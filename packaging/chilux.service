@@ -1,0 +1,31 @@
+[Unit]
+Description=chilux in-memory key-value cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/chilux --bind 127.0.0.1 --port 6379 --threads 0
+Restart=on-failure
+RestartSec=1
+LimitNOFILE=65536
+# The service runs unprivileged and does not need write access to the filesystem.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+# io_uring needs io_uring_setup/enter/register; @system-service does not
+# include them. Listing the three syscalls keeps the default filter closed
+# enough for both the io_uring and epoll backends.
+SystemCallFilter=@system-service io_uring_setup io_uring_enter io_uring_register
+
+[Install]
+WantedBy=multi-user.target

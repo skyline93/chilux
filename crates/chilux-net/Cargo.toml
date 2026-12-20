@@ -1,0 +1,16 @@
+[package]
+name = "chilux-net"
+description = "Event loop abstraction: mio and io_uring backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# No criterion benchmark; `cargo bench` should not start libtest with criterion
+# arguments.
+bench = false
+
+[dependencies]
+mio.workspace = true

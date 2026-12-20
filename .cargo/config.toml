@@ -1,0 +1,4 @@
+# `cargo xtask <cmd>` runs `cargo run --package xtask -- <cmd>`.
+# CI, local development and documentation all use the same entry point.
+[alias]
+xtask = "run --quiet --package xtask --"

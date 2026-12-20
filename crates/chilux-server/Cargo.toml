@@ -1,0 +1,40 @@
+[package]
+name = "chilux-server"
+description = "chilux server binary: config, command table, routing, connection management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "chilux"
+path = "src/main.rs"
+# The server has no criterion benchmarks; without this, `cargo bench` would launch the server with criterion arguments.
+bench = false
+
+[dependencies]
+chilux-net = { path = "../chilux-net" }
+chilux-proto = { path = "../chilux-proto" }
+chilux-store = { path = "../chilux-store" }
+chilux-time = { path = "../chilux-time" }
+mio = { workspace = true }
+ahash = { workspace = true }
+crossbeam-channel = { workspace = true }
+libc = { workspace = true }
+smallvec = { workspace = true }
+mimalloc = { workspace = true, optional = true }
+tikv-jemallocator = { workspace = true, optional = true }
+
+# io_uring exists only on Linux; Cargo allows other platforms to enable the feature (the dependency is simply not built).
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true, optional = true }
+
+[features]
+# A/B between mimalloc / jemalloc / system malloc via features, with no source changes.
+# mimalloc by default; `--no-default-features --features jemalloc-alloc` switches to jemalloc.
+# On Linux the io_uring backend is enabled by default; if runtime probing fails it falls back to epoll.
+default = ["mimalloc-alloc", "io-uring"]
+mimalloc-alloc = ["dep:mimalloc"]
+jemalloc-alloc = ["dep:tikv-jemallocator"]
+io-uring = ["dep:io-uring"]

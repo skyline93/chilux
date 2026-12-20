@@ -1,0 +1,15 @@
+/target
+/bench/results/
+*.profraw
+*.profdata
+.DS_Store
+__pycache__/
+docs/decisions/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/Cargo.lock
+fuzz/coverage/
+tests/clients/python/.venv/
+tests/clients/node/node_modules/
+tests/clients/java/.jars/

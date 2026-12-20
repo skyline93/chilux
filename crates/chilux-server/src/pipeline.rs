@@ -1,0 +1,123 @@
+//! Request parsing and dispatch shared by both event-loop backends.
+//!
+//! The readiness loop (`server`) and the completion-based io_uring loop (`uring_server`) feed
+//! their bytes into the same state machine: parse a batch of commands, prefetch the slots,
+//! dispatch in order, and append replies to the connection's write buffer. Nothing here
+//! touches a socket; each backend advances its own buffers.
+
+use std::time::Instant;
+
+use chilux_proto::{Command, Writer, parse_command};
+
+use crate::dispatch::{ConnCtx, Db, dispatch};
+
+/// Number of prefetched commands per batch. 16 matches the default memtier pipeline depth;
+/// 16 slots (256B) touch at most 16 cache lines on Apple Silicon, and beyond that they start
+/// competing with the entries for bandwidth.
+pub(crate) const PREFETCH_BATCH: usize = 16;
+
+/// Protocol-error reply; the connection is closed after it is sent.
+pub(crate) const PROTOCOL_TOO_BIG: &[u8] = b"-ERR Protocol error: too big request\r\n";
+
+/// One command in a batch: the parse result (borrowing the read buffer) plus its precomputed
+/// key hash.
+struct BatchItem<'a> {
+    cmd: Command<'a>,
+    hash: u64,
+    /// Whether the first argument should be prefetched as a key (commands with at least two
+    /// arguments are all treated as keyed).
+    hot: bool,
+}
+
+/// Parse and execute every complete command in `buf`, appending replies to `wbuf`.
+///
+/// Returns `(bytes consumed, ok)`: the caller drops the consumed prefix; `false` means a
+/// protocol error was found, the error reply is already queued in `wbuf`, and the caller
+/// should close the connection once it has been sent.
+///
+/// Work proceeds in batches (see [`PREFETCH_BATCH`]): parse the whole batch, issue a slot
+/// prefetch for every key, pull the entry cache lines in too, and only then dispatch in order.
+/// Parsing has no side effects, so parsing ahead is safe; the payoff is that key memory
+/// latency overlaps across 16 commands instead of being awaited one by one, which hides
+/// almost all of the random-access latency on cold keys.
+pub fn process_buffer(db: &Db, ctx: &mut ConnCtx, buf: &[u8], wbuf: &mut Vec<u8>) -> (usize, bool) {
+    let version = ctx.version;
+    let slow_threshold_us = db.slowlog_threshold_us();
+    let mut off = 0usize;
+    let mut protocol_error = false;
+
+    'outer: while off < buf.len() {
+        let mut batch: [Option<BatchItem<'_>>; PREFETCH_BATCH] = Default::default();
+        let mut n = 0;
+        let mut parse_err = None;
+
+        // First pass: parse and issue slot prefetches only; no state is modified.
+        while n < PREFETCH_BATCH {
+            match parse_command(buf, off) {
+                Ok(Some((cmd, used))) => {
+                    let hot = cmd.len() >= 2;
+                    let hash = if hot {
+                        db.prefetch(cmd.get(1).expect("len >= 2"))
+                    } else {
+                        0
+                    };
+                    batch[n] = Some(BatchItem { cmd, hash, hot });
+                    off += used;
+                    n += 1;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    parse_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if n == 0 && parse_err.is_none() {
+            break; // partial command; wait for more bytes
+        }
+
+        // Second pass: the slots are mostly in L1 already, so pull in the entry cache lines too.
+        for item in batch[..n].iter().flatten() {
+            if item.hot {
+                db.prefetch_entry(item.hash);
+            }
+        }
+
+        // Third pass: dispatch in order so replies match the request order.
+        let mut executed = 0u64;
+        for slot in &mut batch[..n] {
+            let Some(item) = slot.take() else { break };
+            // Timing costs two clock reads per command, so it is only taken when the slow log
+            // is enabled.
+            let started = (slow_threshold_us >= 0).then(Instant::now);
+            let mut w = Writer::new(&mut *wbuf, version);
+            dispatch(db, &item.cmd, &mut w, ctx);
+            executed += 1;
+            if let Some(started) = started {
+                let elapsed_us = started.elapsed().as_micros() as u64;
+                if elapsed_us as i64 >= slow_threshold_us {
+                    db.record_slow(elapsed_us, &item.cmd, ctx);
+                }
+            }
+            if ctx.closing {
+                break;
+            }
+        }
+        db.add_commands(executed);
+
+        if let Some(e) = parse_err {
+            // Commands parsed before the error already have their replies queued in order;
+            // the error reply follows them.
+            let msg = format!("-ERR Protocol error: {e}\r\n");
+            wbuf.extend_from_slice(msg.as_bytes());
+            protocol_error = true;
+            break 'outer;
+        }
+        if ctx.closing {
+            break 'outer;
+        }
+    }
+
+    (off, !protocol_error)
+}

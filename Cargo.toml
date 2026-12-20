@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/chilux-server"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+smallvec = "1.13"
+memchr = "2.7"
+mio = { version = "1.0", features = ["os-poll", "net"] }
+crossbeam-channel = "0.5"
+libc = "0.2"
+ahash = "0.8"
+hashbrown = "0.15"
+mimalloc = "0.1"
+tikv-jemallocator = "0.8"
+# Data plane backend; Linux only. The crate's default features are disabled because only its
+# low-level syscall wrappers are used.
+io-uring = { version = "0.7", default-features = false }
+# Default features (plotters/rayon) are disabled: CI only needs terminal output.
+criterion = { version = "0.5", default-features = false }
+
+# Release profile: tuned for performance. Read docs/benchmarking.md section 4 before changing it.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+# Keep line tables so `perf annotate` remains useful; omit full debug info to reduce binary size.
+debug = "line-tables-only"
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+debug = true

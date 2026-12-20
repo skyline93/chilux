@@ -1,0 +1,17 @@
+[package]
+name = "chilux-bench"
+description = "Built-in micro benchmark client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "chilux-bench"
+path = "src/main.rs"
+# This is a load-test client, not a criterion benchmark; otherwise `cargo bench`
+# would feed criterion arguments to it.
+bench = false
+
+[dependencies]

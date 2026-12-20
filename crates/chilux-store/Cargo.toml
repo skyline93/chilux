@@ -1,0 +1,26 @@
+[package]
+name = "chilux-store"
+description = "Shard-local storage engine: entry layout, hash table, memory accounting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+ahash.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+hashbrown.workspace = true
+
+[[bench]]
+name = "hashing"
+harness = false
+
+[[bench]]
+name = "entry"
+harness = false

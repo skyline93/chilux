@@ -1,0 +1,116 @@
+# Observability
+
+chilux exposes runtime state through three interfaces: `INFO`, the slow log, and a
+Prometheus endpoint.
+
+## INFO
+
+`INFO` returns a bulk string in Redis format. With no arguments all sections are returned;
+passing section names (or `all`, `default`, `everything`) selects sections.
+
+| Section | Highlights |
+|---|---|
+| `Server` | `redis_version:7.2.0` (compatibility identifier), `chilux_version`, `redis_mode`, `os`, `arch_bits`, `multiplexing_api` (event-loop backend), `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`, `io_threads_active` |
+| `Clients` | `connected_clients`, `blocked_clients` |
+| `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_dataset`, `allocator_*`, `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator` |
+| `Persistence` | Static values reporting that persistence is disabled |
+| `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `total_net_input_bytes`, `total_net_output_bytes`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_reads_processed`, `total_writes_processed` |
+| `Replication` | Static master role values |
+| `CPU` | `used_cpu_sys`, `used_cpu_user` in seconds |
+| `Cluster` | `cluster_enabled:0` |
+| `Keyspace` | `db0:keys=<n>,expires=<n>,avg_ttl=0` (omitted when the database is empty) |
+
+`redis_version` is reported as a compatibility identifier so that tools such as
+`redis_exporter` and client libraries that gate features on version parsing accept chilux.
+The actual chilux version is available as `chilux_version` and in `--version`.
+
+## Slow log
+
+Commands whose execution time is at least `slowlog-log-slower-than` microseconds are
+recorded with:
+
+- a monotonically increasing entry id,
+- the Unix timestamp of execution,
+- the duration in microseconds,
+- the command name and arguments,
+- the client address and name.
+
+Configuration:
+
+| Setting | CLI flag | Default |
+|---|---|---|
+| Threshold (µs) | `--slowlog-log-slower-than` | `10000` |
+| Maximum entries | `--slowlog-max-len` | `128` |
+
+Both settings can be changed at runtime with `CONFIG SET slowlog-log-slower-than <us>`
+(a negative value disables the slow log) and `CONFIG SET slowlog-max-len <n>`.
+
+Commands:
+
+```
+SLOWLOG GET [count]   # newest entries first; count 0 returns an empty array, negative returns all
+SLOWLOG LEN           # current number of entries
+SLOWLOG RESET         # clear the log
+```
+
+The timing hook is only active when the threshold is non-negative. When timing is enabled
+it reads the clock once before and once after each command in the batch.
+
+## Prometheus endpoint
+
+Start the endpoint with `--metrics-port <port>` (and optionally `--metrics-bind <addr>`):
+
+```bash
+chilux --port 6379 --metrics-port 9100
+curl -s http://127.0.0.1:9100/metrics
+```
+
+Only `GET /metrics` returns metrics (`200 OK`, `text/plain; version=0.0.4`); other paths
+return `404`.
+
+### Exposed metrics
+
+| Metric | Type | Description |
+|---|---|---|
+| `chilux_up` | gauge | Always `1` while the process is running |
+| `chilux_build_info{version,allocator}` | gauge | Build information |
+| `chilux_uptime_seconds` | gauge | Process uptime |
+| `chilux_connected_clients` | gauge | Open client connections |
+| `chilux_total_connections_received_total` | counter | Accepted connections |
+| `chilux_total_commands_processed_total` | counter | Commands executed |
+| `chilux_instantaneous_ops_per_sec` | gauge | Recent command rate |
+| `chilux_keyspace_hits_total` | counter | Key lookups that hit |
+| `chilux_keyspace_misses_total` | counter | Key lookups that missed |
+| `chilux_expired_keys_total` | counter | Keys removed by expiry |
+| `chilux_evicted_keys_total` | counter | Keys removed by eviction |
+| `chilux_net_input_bytes_total` | counter | Bytes read from clients |
+| `chilux_net_output_bytes_total` | counter | Bytes written to clients |
+| `chilux_reads_processed_total` | counter | Read command events |
+| `chilux_writes_processed_total` | counter | Write command events |
+| `chilux_db_keys` | gauge | Live keys |
+| `chilux_db_keys_expiring` | gauge | Keys with an expiry |
+| `chilux_used_memory_bytes` | gauge | Accounted memory |
+| `chilux_used_memory_rss_bytes` | gauge | Resident set size |
+| `chilux_used_memory_peak_bytes` | gauge | Peak accounted memory |
+| `chilux_maxmemory_bytes` | gauge | Configured limit (`0` = unlimited) |
+| `chilux_mem_fragmentation_ratio` | gauge | RSS / accounted memory |
+| `chilux_mem_allocator_info{allocator}` | gauge | Active allocator |
+| `chilux_maxmemory_policy_info{policy}` | gauge | Configured eviction policy |
+| `chilux_process_cpu_seconds_total{mode}` | counter | User and system CPU time |
+| `chilux_slowlog_length` | gauge | Slow-log entries |
+
+### Scraping from redis_exporter
+
+`redis_exporter` normally connects to a Redis instance over RESP and parses `INFO`, so it
+can scrape chilux directly without the Prometheus endpoint:
+
+```bash
+redis_exporter --redis.addr=redis://127.0.0.1:6379
+```
+
+The fields emitted by `redis_exporter` for chilux come from the `INFO` sections listed
+above. Fields that chilux reports as static zero values (replication, persistence, Pub/Sub)
+will appear as zero in the exporter's output.
+
+The native `/metrics` endpoint is exposed by chilux itself and is intended for deployments
+that do not want to run a separate exporter.

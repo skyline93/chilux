@@ -1,0 +1,126 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain version comes from rust-toolchain.toml; do not repeat it here.
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Same entry point as local development: format check, clippy, tests.
+      - name: Check
+        run: cargo xtask ci
+
+  clients:
+    name: client smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools python3-venv
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # Exercises redis-py, go-redis, node-redis and jedis against one server.
+      - name: Run client smoke tests
+        run: tests/clients/run.sh
+
+  fuzz:
+    name: fuzz smoke
+    # Short fuzz runs on pushes to main and on demand; pull requests skip them.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz targets
+        run: |
+          cd fuzz
+          for target in parse pipeline commands all; do
+            echo "::group::fuzz $target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=20 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+
+  container:
+    name: container build
+    # Builds the static image and checks that the container answers PING.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t chilux:ci .
+
+      - name: Install redis-cli
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools
+
+      - name: Run container
+        run: |
+          docker run -d --name chilux-ci -p 6379:6379 chilux:ci
+          trap 'docker logs chilux-ci || true; docker rm -f chilux-ci || true' EXIT
+          for _ in $(seq 1 100); do
+            if redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -q PONG; then
+              echo "container answered PING"
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "container did not answer PING" >&2
+          exit 1

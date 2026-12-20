@@ -1,0 +1,9 @@
+.git
+.target
+target
+bench/results
+docs/decisions
+*.profraw
+*.profdata
+.DS_Store
+__pycache__

@@ -1,0 +1,138 @@
+# chilux
+
+[![CI](https://github.com/skyline93/chilux/actions/workflows/ci.yml/badge.svg)](https://github.com/skyline93/chilux/actions/workflows/ci.yml)
+
+chilux is a Redis-compatible in-memory key-value cache written in Rust, focused on
+low tail latency, multi-core throughput and compact per-key memory usage.
+
+## Project status
+
+v0.1 is the first release. It covers the string data type, expiry, eviction,
+observability and packaging. Persistence, replication, transactions, Pub/Sub, Lua
+scripting, cluster mode and non-string data types are not implemented yet.
+
+## Requirements
+
+- Linux (io_uring, with epoll fallback) or macOS (kqueue).
+- Rust 1.85 or newer. `rust-toolchain.toml` pins the exact toolchain used by CI.
+
+## Features
+
+- **Redis protocol**: RESP2 and RESP3 wire formats, compatible with existing Redis clients.
+- **Strings and expiry**: `GET`/`SET` with `EX`/`PX`/`NX`/`XX`/`GET`/`KEEPTTL`, counters,
+  `MGET`/`MSET`, key management, `SCAN`, TTL and expiration, `maxmemory` eviction policies.
+- **Shared-memory, multi-threaded design**: a single copy of the data lives in segmented,
+  sharded tables; each connection is pinned to a worker thread with its own event loop.
+- **Pluggable event loop backends**: `io_uring` and `epoll` on Linux, `kqueue` on macOS.
+- **Allocator selection**: mimalloc (default) or jemalloc at build time.
+- **Observability**: Redis-style `INFO` sections, `SLOWLOG`, and a Prometheus `/metrics`
+  endpoint.
+- **Static binary**: builds as a self-contained Linux binary with musl for containers and
+  minimal hosts.
+
+## Quick start
+
+### Build from source
+
+```bash
+cargo build --release
+./target/release/chilux --port 6379
+```
+
+Verify the server is running:
+
+```bash
+redis-cli -p 6379 PING
+```
+
+### Run with Docker
+
+```bash
+docker build -t chilux .
+docker run --rm -p 6379:6379 chilux
+```
+
+### Benchmark
+
+```bash
+CHILUX_PORT=6379 bench/run.sh --target chilux --duration 5
+```
+
+See [docs/benchmarking.md](docs/benchmarking.md) for the full methodology and
+reproducibility requirements.
+
+## Configuration
+
+chilux is configured through command-line flags. Both `--flag value` and `--flag=value` are
+accepted.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--bind ADDR` | `127.0.0.1` | Listen address |
+| `--port PORT` | `6379` | Listen port |
+| `--threads N` | available parallelism | Worker thread count; `1` uses a single lock-free loop |
+| `--backend mio\|io_uring` | `io_uring` on Linux, `mio` elsewhere | Event-loop backend |
+| `--maxmemory SIZE` | `0` (unlimited) | Memory limit, e.g. `256mb`, `2gb` |
+| `--maxmemory-policy POLICY` | `noeviction` | Eviction policy |
+| `--slowlog-log-slower-than US` | `10000` | Slow-log threshold in microseconds; negative disables |
+| `--slowlog-max-len N` | `128` | Maximum slow-log entries |
+| `--metrics-bind ADDR` | `127.0.0.1` | Address for the Prometheus endpoint |
+| `--metrics-port PORT` | `0` (disabled) | Port for the Prometheus endpoint |
+
+Run `chilux --help` for the complete list. See
+[docs/configuration.md](docs/configuration.md) for details.
+
+## Commands
+
+chilux implements a focused subset of the Redis command set covering connection setup,
+strings, counters, key management, TTL, scanning, and server introspection. Transactions,
+Lua scripting, Pub/Sub, cluster mode and non-string data types are not part of the v0.1
+scope.
+
+See [docs/commands.md](docs/commands.md) for the supported command reference.
+
+## Observability
+
+- `INFO [section]` reports server, client, memory, stats, keyspace, command statistics and
+  latency statistics.
+- `SLOWLOG GET|LEN|RESET` exposes commands that exceeded the slow-log threshold.
+- `--metrics-port` serves Prometheus metrics at `/metrics`, including field names used by
+  `redis_exporter`.
+
+See [docs/observability.md](docs/observability.md) for details.
+
+## Documentation
+
+- [Configuration](docs/configuration.md)
+- [Command reference](docs/commands.md)
+- [Observability](docs/observability.md)
+- [Deployment](docs/deployment.md)
+- [Benchmarking](docs/benchmarking.md)
+- [Changelog](CHANGELOG.md)
+
+## Development
+
+```bash
+cargo xtask ci        # fmt check, clippy with -D warnings, workspace tests
+```
+
+CI runs the same entry point on Linux and macOS, plus client smoke tests in four
+languages, short fuzz runs and a container build. See
+[.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+The workspace is organized as follows:
+
+| Crate | Role |
+|---|---|
+| `chilux-proto` | RESP2/RESP3 incremental parser and reply encoder |
+| `chilux-store` | Segmented sharded storage, entry layout, open-addressing table, eviction |
+| `chilux-time` | Coarse clock and hierarchical timing wheel for expiration |
+| `chilux-net` | Connection buffering and event-loop backends |
+| `chilux-server` | The `chilux` server binary |
+| `chilux-bench` | In-process micro-benchmark driver |
+| `chilux-compat` | Differential test tool `chilux-diff` and `chilux-mget` benchmark |
+| `xtask` | Format, lint, test and benchmark-check automation |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

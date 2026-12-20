@@ -1,0 +1,448 @@
+//! Single-threaded event loop (kevent64, level-triggered).
+//!
+//! One thread, one kqueue, one `Db`: in single-threaded mode no locking is needed at all.
+//! Connection state machine:
+//!
+//! ```text
+//! READABLE ──read until WouldBlock──► parse ──dispatch──► reply buffer
+//!                                                          │
+//!                                    flush ◄───────────────┘
+//!                                      │  data remains
+//!                                      ▼
+//!                            register READABLE|WRITABLE ──drained──► keep only READABLE
+//! ```
+//!
+//! One wakeup drains the socket completely (until `WouldBlock`): a `kevent64` wakeup
+//! measures about 22µs on this machine, while one extra `recv` costs only 0.3µs. When a
+//! pipelined batch is split across several TCP segments, sleeping one fewer time matters
+//! far more than making one fewer syscall.
+
+use std::io::{self, ErrorKind};
+use std::net::{Shutdown, ToSocketAddrs};
+use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crossbeam_channel::Receiver;
+
+use mio::net::{TcpListener, TcpStream};
+
+use crate::config::Config;
+use crate::dispatch::{ConnCtx, Db};
+use crate::evloop::{self, EventLoop, Waker};
+use crate::pipeline::{PROTOCOL_TOO_BIG, process_buffer};
+use chilux_net::{Conn, NetConfig};
+
+/// Connection token (connection index within this core). 0 is reserved for the listening socket.
+type Token = u32;
+
+/// Fixed token for the listening socket; connection tokens start at 1.
+const LISTENER: Token = 0;
+
+/// Idle wait policy for `kevent64`. Defaults to `None` (sleep until an event);
+/// `CHILUX_POLL_US=<microseconds>` switches to a short timed sleep, used to quantify
+/// the cost of "falling asleep and being woken again".
+fn idle_timeout_from_env() -> Option<Duration> {
+    match std::env::var("CHILUX_POLL_US").ok()?.parse::<u64>().ok()? {
+        0 => None,
+        us => Some(Duration::from_micros(us)),
+    }
+}
+
+/// Number of extra zero-timeout poll rounds after a batch of events (`CHILUX_SPIN_ROUNDS`,
+/// default 0).
+///
+/// When busy, the next batch of requests is often already in the kernel queue, so a
+/// zero-timeout poll can save a sleep/wakeup; when idle, the first empty scan falls back to
+/// blocking. An empty `kevent64` scan measures about 12µs on macOS, so this is off by
+/// default; whether it pays off is left to benchmarks.
+fn spin_rounds_from_env() -> u32 {
+    std::env::var("CHILUX_SPIN_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Event-loop server. In single-threaded mode it owns the `Db`; in shared mode each of
+/// several threads starts its own `Server`, sharing one `Arc<Db>` and one `NetConfig`.
+pub struct Server {
+    poll: Box<dyn EventLoop>,
+    /// Listening socket. In single-threaded mode the server accepts itself; in shared
+    /// mode only the acceptor thread has one, worker threads leave `listener` as `None`
+    /// and receive connections from `inbox`.
+    listener: Option<TcpListener>,
+    net: NetConfig,
+    db: Arc<Db>,
+    /// Indexed by token (`Token(0)` is the listening socket, connections start at 1).
+    /// Tokens are monotonically increasing integers, so a `Vec` avoids hashing and probing
+    /// on every event.
+    clients: Vec<Option<Client>>,
+    next_token: usize,
+    /// Base for `CLIENT ID`. 0 in single-threaded mode; in shared mode each thread owns the high 32 bits.
+    id_base: u64,
+    /// Connections handed over by the acceptor in shared mode. Arrival is signalled by `EVFILT_USER`.
+    inbox: Option<Receiver<NewConn>>,
+    /// Reused event snapshot, avoiding a `Vec` allocation on every poll wakeup.
+    ready: Vec<(Token, bool, bool)>,
+    /// Timeout for `kevent64` when idle. `None` means sleep until an event (the default).
+    idle_timeout: Option<Duration>,
+    /// Number of extra zero-timeout poll rounds after processing a batch of events; 0 means block immediately (the default).
+    spin_rounds: u32,
+}
+
+/// One accepted connection handed over by the acceptor thread.
+pub struct NewConn {
+    pub stream: mio::net::TcpStream,
+    pub id: u64,
+    pub peer: String,
+    pub local: String,
+}
+
+struct Client {
+    stream: TcpStream,
+    conn: Conn,
+    ctx: ConnCtx,
+    /// Whether `WRITABLE` is currently registered.
+    want_write: bool,
+}
+
+impl Server {
+    /// Bind the address and register the listening socket. Used by the single-threaded
+    /// server path (`--threads 1`); the shared-store path accepts connections in `shared`.
+    pub fn bind(cfg: &Config) -> io::Result<Self> {
+        let addr = format!("{}:{}", cfg.bind, cfg.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no address to bind"))?;
+        let listener = TcpListener::bind(addr)?;
+        let mut poll = evloop::new()?;
+        poll.set_interest(AsRawFd::as_raw_fd(&listener), LISTENER, true, false);
+
+        let db = Db::new(cfg.maxmemory);
+        db.set_policy(cfg.maxmemory_policy);
+        db.set_port(cfg.port);
+        db.set_threads(1);
+
+        Ok(Self {
+            poll,
+            listener: Some(listener),
+            net: NetConfig::default(),
+            db: Arc::new(db),
+            clients: Vec::new(),
+            next_token: 1,
+            id_base: 0,
+            inbox: None,
+            ready: Vec::with_capacity(1024),
+            idle_timeout: idle_timeout_from_env(),
+            spin_rounds: spin_rounds_from_env(),
+        })
+    }
+
+    /// Shared mode: start a server on a listener already bound by the calling thread,
+    /// with the data plane shared across the other threads.
+    ///
+    /// `listener` must already be non-blocking; `id_base` keeps the threads' `CLIENT ID`s disjoint.
+    pub fn shared(
+        db: Arc<Db>,
+        net: NetConfig,
+        id_base: u64,
+        poll: Box<dyn EventLoop>,
+        inbox: Receiver<NewConn>,
+    ) -> Self {
+        Self {
+            poll,
+            listener: None,
+            net,
+            db,
+            clients: Vec::new(),
+            next_token: 1,
+            id_base,
+            inbox: Some(inbox),
+            ready: Vec::with_capacity(1024),
+            idle_timeout: idle_timeout_from_env(),
+            spin_rounds: spin_rounds_from_env(),
+        }
+    }
+
+    /// Wake handle: another thread triggers an `EVFILT_USER` event and this thread's `poll`
+    /// returns immediately. Single-threaded mode uses it to turn SIGINT/SIGTERM into a clean exit.
+    pub fn waker(&self) -> Waker {
+        self.poll.waker()
+    }
+
+    /// Shared data plane. Used to attach runtime settings and the metrics endpoint before
+    /// the loop starts.
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
+    }
+
+    /// Main loop. Without TTLs it blocks on `kevent64` forever: leaving poll without a
+    /// timeout means the kernel does not have to install a timer per call (a cost paid on
+    /// every call on macOS). When the store has TTLs it switches to a 50ms timeout so active
+    /// expiry keeps up. To exit, the main thread wakes the loop with a `kq::Waker` that
+    /// triggers an `EVFILT_USER` event.
+    ///
+    /// Spinning while idle and probing with a non-blocking `recv` instead of waking were
+    /// both tried: one `recv` costs about 0.7µs on this machine, and spinning six threads
+    /// pushed CPU to 98% while throughput dropped from 2.49M to 2.21M. Wakeups are expensive
+    /// (about 12µs) but probing is more so, hence blocking.
+    pub fn run(&mut self, stop: Option<&AtomicBool>) -> io::Result<()> {
+        // Remaining zero-timeout poll rounds. Non-zero only when `CHILUX_SPIN_ROUNDS > 0`.
+        let mut spins_left = 0u32;
+        loop {
+            // Attach connections handed over by the acceptor first (usually zero).
+            self.drain_inbox();
+            // Refresh the coarse clock once per round; the command hot path only reads the cached value.
+            self.db.tick();
+            self.db.drain_local_stats();
+            self.db.expire_tick();
+
+            let timeout = if self.db.expires_count() > 0 {
+                Some(Duration::from_millis(50))
+            } else if spins_left > 0 {
+                Some(Duration::ZERO)
+            } else {
+                self.idle_timeout
+            };
+            self.poll.poll(timeout)?;
+
+            self.ready.clear();
+            let mut quit = false;
+            for event in self.poll.events() {
+                if event.is_wake() {
+                    quit = stop.is_some_and(|s| s.load(Ordering::Acquire));
+                    continue;
+                }
+                self.ready
+                    .push((event.token(), event.is_readable(), event.is_writable()));
+            }
+            if quit {
+                return Ok(());
+            }
+
+            if self.ready.is_empty() {
+                // An empty scan: stop spinning, sleep until an event next round.
+                spins_left = 0;
+                continue;
+            }
+
+            for i in 0..self.ready.len() {
+                let (token, readable, writable) = self.ready[i];
+                match &self.listener {
+                    Some(_) if token == LISTENER => self.accept_ready(),
+                    _ => self.on_event(token, readable, writable),
+                }
+            }
+            // Just finished a batch; the next one is likely already in the kernel queue, so poll with zero timeout for a few more rounds.
+            spins_left = self.spin_rounds;
+        }
+    }
+
+    /// Take in connections handed over by the acceptor.
+    fn drain_inbox(&mut self) {
+        // Take the Receiver out so the loop can use `&mut self`; put it back afterwards.
+        let Some(inbox) = self.inbox.take() else {
+            return;
+        };
+        while let Ok(conn) = inbox.try_recv() {
+            self.attach(conn.stream, conn.id, conn.peer, conn.local);
+        }
+        self.inbox = Some(inbox);
+    }
+
+    /// One connection event: write → read → dispatch → flush → adjust the interest set.
+    fn on_event(&mut self, token: Token, readable: bool, writable: bool) {
+        if self.clients.get(token as usize).is_none_or(Option::is_none) {
+            return;
+        }
+
+        if writable && !self.flush(token) {
+            self.close(token);
+            return;
+        }
+
+        if readable && !self.read_and_dispatch(token) {
+            self.close(token);
+            return;
+        }
+
+        if !self.flush(token) {
+            self.close(token);
+            return;
+        }
+
+        self.update_interest(token);
+
+        // QUIT: close after all replies are sent.
+        if self
+            .clients
+            .get(token as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.ctx.closing && c.conn.backlog() == 0)
+        {
+            self.close(token);
+        }
+    }
+
+    fn accept_ready(&mut self) {
+        // As above: take the listener out so the accept loop can use `&mut self`, then put it back.
+        let Some(listener) = self.listener.take() else {
+            return;
+        };
+        loop {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    let local = stream
+                        .local_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_default();
+                    if self.net.tcp_nodelay {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    self.attach(stream, 0, peer.to_string(), local);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        self.listener = Some(listener);
+    }
+
+    /// Attach a connection to this thread's event loop. `id == 0` means use the thread's own connection number.
+    fn attach(&mut self, stream: TcpStream, id: u64, peer: String, local: String) {
+        let token = self.next_token as Token;
+        self.next_token += 1;
+        self.poll
+            .set_interest(AsRawFd::as_raw_fd(&stream), token, true, false);
+
+        let id = if id == 0 {
+            self.id_base + u64::from(token)
+        } else {
+            id
+        };
+        let ctx = ConnCtx::new(id, peer, local);
+        if self.clients.len() <= token as usize {
+            self.clients.resize_with(token as usize + 1, || None);
+        }
+        self.clients[token as usize] = Some(Client {
+            stream,
+            conn: Conn::new(&self.net),
+            ctx,
+            want_write: false,
+        });
+        self.db.connection_opened();
+    }
+
+    /// Drain the socket. Returning `false` means the connection should be closed.
+    ///
+    /// Read until `WouldBlock` rather than stopping at a "short read": one `kevent64`
+    /// wakeup measures about 22µs on this machine, while one extra `recv` costs only 0.3µs.
+    /// A pipelined batch of 16 commands is often split across several TCP segments, and
+    /// stopping at a short read turns the whole batch into several wakeups, each carrying
+    /// only three or four commands — with 6 threads in shared mode, measured polls/op is
+    /// about 1/3.4 at 22µs each, with the CPU spent entirely on wakeups.
+    fn read_and_dispatch(&mut self, token: Token) -> bool {
+        let Some(client) = self
+            .clients
+            .get_mut(token as usize)
+            .and_then(Option::as_mut)
+        else {
+            return true;
+        };
+
+        let mut input = 0usize;
+        loop {
+            match client.conn.read_from(&mut client.stream) {
+                Ok(0) => return false, // peer closed
+                // Keep reading until the kernel queue is actually empty.
+                Ok(n) => {
+                    input += n;
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    // The read buffer is full without a complete command.
+                    client.conn.write_buf().extend_from_slice(PROTOCOL_TOO_BIG);
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+
+        if input > 0 {
+            self.db.add_net_input(input);
+        }
+        self.process(token)
+    }
+
+    /// Parse and execute every complete command in the read buffer. Returning `false`
+    /// means a protocol error and the connection should be closed.
+    ///
+    /// The real batching lives in [`crate::pipeline::process_buffer`]; this only borrows the
+    /// connection's read and write buffers together and discards the consumed prefix.
+    fn process(&mut self, token: Token) -> bool {
+        let Some(client) = self
+            .clients
+            .get_mut(token as usize)
+            .and_then(Option::as_mut)
+        else {
+            return true;
+        };
+
+        // Borrow the read buffer (read-only) and write buffer (writable) together: replies go
+        // straight into the connection's write buffer, avoiding an intermediate buffer and a
+        // full copy (an expensive copy for large values).
+        let (buf, wbuf) = client.conn.split();
+        let (off, ok) = process_buffer(&self.db, &mut client.ctx, buf, wbuf);
+        client.conn.consume(off);
+        ok
+    }
+
+    /// Event-loop diagnostic counters: `(poll calls, total nanoseconds, empty returns, empty-return nanoseconds)`.
+    pub fn poll_stats(&self) -> (u64, u64, u64, u64) {
+        self.poll.stats()
+    }
+
+    /// Push the write buffer to the socket. Returning `false` means a connection error and it should be closed.
+    fn flush(&mut self, token: Token) -> bool {
+        let Some(Some(client)) = self.clients.get_mut(token as usize) else {
+            return true;
+        };
+        match client.conn.flush_to(&mut client.stream) {
+            Ok(written) => {
+                if written > 0 {
+                    self.db.add_net_output(written);
+                    self.db.add_write_event();
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Register `WRITABLE` while the write buffer has data left and withdraw it once drained, avoiding spurious wakeups.
+    fn update_interest(&mut self, token: Token) {
+        let Some(Some(client)) = self.clients.get_mut(token as usize) else {
+            return;
+        };
+        let want = client.conn.backlog() > 0;
+        if want == client.want_write {
+            return;
+        }
+        let fd = AsRawFd::as_raw_fd(&client.stream);
+        self.poll.set_interest(fd, token, true, want);
+        client.want_write = want;
+    }
+
+    /// Best-effort send of any remaining replies, then close the connection.
+    fn close(&mut self, token: Token) {
+        if let Some(mut client) = self.clients.get_mut(token as usize).and_then(Option::take) {
+            self.db.connection_closed();
+            let _ = client.conn.flush_to(&mut client.stream);
+            let _ = client.stream.shutdown(Shutdown::Both);
+        }
+    }
+}

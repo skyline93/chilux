@@ -1,0 +1,17 @@
+//! chilux server library.
+//!
+//! The server binary is a thin wrapper around these modules. Exposing them as a library
+//! lets compatibility tools, deterministic fuzz harnesses and integration tests parse
+//! protocol input and drive the command dispatcher in-process.
+
+pub mod config;
+pub mod dispatch;
+pub mod evloop;
+pub mod metrics;
+pub mod pipeline;
+pub mod server;
+pub mod shared;
+pub mod slowlog;
+pub mod sys;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub mod uring_server;

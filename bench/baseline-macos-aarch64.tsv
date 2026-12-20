@@ -1,0 +1,10 @@
+# Criterion micro-benchmark baseline (macos/aarch64). Regenerate after changing machines with `cargo xtask bench-check --update`.
+ahash_16B-key	608.578
+encode/bulk_32b_p16	128.724
+entry_alloc_free/1kb	23.451
+entry_alloc_free/32b	17.739
+entry_replace/1kb	22.735
+entry_replace/32b	16.378
+hashbrown_get-1M	2657.072
+parse/get_32b_p16	205.813
+chilux_get-1M	2052.598

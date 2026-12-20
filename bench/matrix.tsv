@@ -1,0 +1,34 @@
+# Benchmark scenario matrix. TSV rather than YAML: run.sh needs a zero-dependency
+# parser, and a YAML-subset parser eventually bites.
+#
+# Columns:
+#
+#   id           unique scenario name, used as the result directory and the comparison key
+#   tool         load generator: memtier | redis-benchmark
+#   server       target: redis | chilux (addresses from REDIS_HOST/PORT and CHILUX_HOST/PORT)
+#   test         get | set | mixed
+#   ratio        memtier --ratio (reads:writes); ignored for get/set rows
+#   data_size    value size in bytes; the key size is the tool default
+#   pipeline     pipeline depth
+#   threads      client threads (memtier)
+#   clients      connections per thread (memtier); total connections for redis-benchmark
+#   key_max      keyspace size
+#   key_pattern  memtier key distribution: P:P uniform, R:R random, G:G Gaussian (zipf-like)
+#   seconds      measurement time in seconds; redis-benchmark ignores it (fixed request count)
+#   notes        free-form note, may be empty
+id	tool	server	test	ratio	data_size	pipeline	threads	clients	key_max	key_pattern	seconds	notes
+base-get-32-p1	memtier	redis	get	0:1	32	1	4	16	1000000	P:P	60	single-request latency and throughput floor
+base-get-32-p16	memtier	redis	get	0:1	32	16	4	16	1000000	P:P	60	primary GET throughput metric
+base-get-32-p64	memtier	redis	get	0:1	32	64	4	16	1000000	P:P	60	deep-pipeline ceiling
+base-set-32-p1	memtier	redis	set	1:0	32	1	4	16	1000000	P:P	60	single-request SET throughput
+base-set-32-p16	memtier	redis	set	1:0	32	16	4	16	1000000	P:P	60	write path and syscall amortization
+base-set-32-p64	memtier	redis	set	1:0	32	64	4	16	1000000	P:P	60	deep-pipeline writes
+base-mix-32-p16	memtier	redis	mixed	1:1	32	16	4	16	1000000	P:P	60	read/write mix
+base-get-256-p16	memtier	redis	get	0:1	256	16	4	16	1000000	P:P	60	medium values
+base-get-1k-p16	memtier	redis	get	0:1	1024	16	4	16	1000000	P:P	60	primary 1 KB GET metric
+base-mix-1k-p16	memtier	redis	mixed	1:1	1024	16	4	16	1000000	P:P	60	primary 1 KB mixed metric
+base-mix-10k-p16	memtier	redis	mixed	1:1	10240	16	4	16	200000	P:P	60	large values, memcpy cost; 200k keys to stay near 10 GB
+base-conn-256	memtier	redis	get	0:1	32	16	4	64	1000000	P:P	60	256 connections, connection scaling
+base-zipf-1k-p16	memtier	redis	mixed	1:9	1024	16	4	16	1000000	G:G	60	non-uniform distribution
+smoke-get-32	redis-benchmark	redis	get	-	32	1	-	50	1000000	-	30	toolchain smoke test
+smoke-set-32	redis-benchmark	redis	set	-	32	1	-	50	1000000	-	30	toolchain smoke test

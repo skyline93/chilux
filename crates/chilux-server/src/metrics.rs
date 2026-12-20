@@ -1,0 +1,324 @@
+//! Prometheus metrics endpoint.
+//!
+//! Enabled with `--metrics-port`; listens on `--metrics-bind` (default
+//! `127.0.0.1`) and serves a text exposition at `GET /metrics`. The endpoint
+//! reads live counters from the shared [`Db`], so it works in both single
+//! threaded and shared data-plane modes.
+//!
+//! The exposition keeps the conventional Prometheus naming: counters end in
+//! `_total`, sizes carry a unit suffix, and every family has a `# HELP` and
+//! `# TYPE` line.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::dispatch::Db;
+use crate::sys;
+
+/// Apply runtime settings from the command line and start the Prometheus endpoint when a
+/// port was given.
+pub fn configure(
+    db: &Arc<Db>,
+    cfg: &crate::config::Config,
+    backend_name: &str,
+) -> std::io::Result<()> {
+    db.set_backend_name(backend_name);
+    db.set_slowlog_threshold(cfg.slowlog_threshold_us);
+    db.set_slowlog_max_len(cfg.slowlog_max_len);
+    if cfg.metrics_port != 0 {
+        spawn(Arc::clone(db), &cfg.metrics_bind, cfg.metrics_port)?;
+    }
+    Ok(())
+}
+
+/// Start the metrics listener on `bind:port`.
+///
+/// The listener is moved to a dedicated thread; the caller keeps running the
+/// data plane. A port of `0` disables the endpoint and must be checked by the
+/// caller before calling this function.
+pub fn spawn(db: Arc<Db>, bind: &str, port: u16) -> std::io::Result<()> {
+    let addr = format!("{bind}:{port}")
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address to bind")
+        })?;
+    let listener = TcpListener::bind(addr).map_err(|err| {
+        std::io::Error::new(err.kind(), format!("cannot listen on {addr}: {err}"))
+    })?;
+    std::thread::Builder::new()
+        .name("chilux-metrics".into())
+        .spawn(move || serve(listener, db))?;
+    Ok(())
+}
+
+fn serve(listener: TcpListener, db: Arc<Db>) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut request = [0u8; 2048];
+        let Ok(n) = stream.read(&mut request) else {
+            continue;
+        };
+        let (status, body) = route(&request[..n], &db);
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        let _ = stream.write_all(&response);
+    }
+}
+
+fn route(request: &[u8], db: &Db) -> (&'static str, String) {
+    let mut parts = request.split(|b| *b == b' ').filter(|p| !p.is_empty());
+    let method = parts.next();
+    let path = parts.next();
+    match (method, path) {
+        (Some(b"GET"), Some(path)) if path.starts_with(b"/metrics") => ("200 OK", body(db)),
+        (Some(b"GET"), Some(b"/")) => (
+            "200 OK",
+            "chilux metrics endpoint\nuse GET /metrics\n".to_owned(),
+        ),
+        (Some(_), Some(_)) => ("404 Not Found", "not found\n".to_owned()),
+        _ => ("400 Bad Request", "bad request\n".to_owned()),
+    }
+}
+
+fn body(db: &Db) -> String {
+    let stats = db.stats();
+    let used = db.memory_breakdown().total();
+    let peak = db.note_memory_peak(used);
+    let rss = sys::resident_memory();
+    let limit = db.memory_limit();
+    let (sys_cpu, user_cpu) = sys::cpu_times();
+    let frag = if used == 0 {
+        0.0
+    } else {
+        rss as f64 / used as f64
+    };
+    let mut out = String::with_capacity(2048);
+    out.push_str("# HELP chilux_up Whether the process is running.\n");
+    out.push_str("# TYPE chilux_up gauge\nchilux_up 1\n");
+    out.push_str("# HELP chilux_build_info Build information.\n");
+    out.push_str("# TYPE chilux_build_info gauge\n");
+    out.push_str(&format!(
+        "chilux_build_info{{version=\"{}\",allocator=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION"),
+        allocator_name(),
+    ));
+    gauge(
+        &mut out,
+        "chilux_uptime_seconds",
+        "Process uptime.",
+        db.uptime().as_secs(),
+    );
+    gauge(
+        &mut out,
+        "chilux_connected_clients",
+        "Currently open client connections.",
+        stats.connected_clients,
+    );
+    counter(
+        &mut out,
+        "chilux_total_connections_received_total",
+        "Connections accepted since start.",
+        stats.total_connections,
+    );
+    counter(
+        &mut out,
+        "chilux_total_commands_processed_total",
+        "Commands executed since start.",
+        stats.total_commands,
+    );
+    gauge(
+        &mut out,
+        "chilux_instantaneous_ops_per_sec",
+        "Commands per second, sampled on scrape.",
+        db.ops_per_sec(),
+    );
+    counter(
+        &mut out,
+        "chilux_keyspace_hits_total",
+        "Successful key lookups.",
+        stats.keyspace_hits,
+    );
+    counter(
+        &mut out,
+        "chilux_keyspace_misses_total",
+        "Key lookups that found no live key.",
+        stats.keyspace_misses,
+    );
+    counter(
+        &mut out,
+        "chilux_expired_keys_total",
+        "Keys removed by expiration.",
+        stats.expired_keys,
+    );
+    counter(
+        &mut out,
+        "chilux_evicted_keys_total",
+        "Keys removed by maxmemory eviction.",
+        stats.evicted_keys,
+    );
+    counter(
+        &mut out,
+        "chilux_net_input_bytes_total",
+        "Bytes read from client sockets.",
+        stats.net_input_bytes,
+    );
+    counter(
+        &mut out,
+        "chilux_net_output_bytes_total",
+        "Bytes written to client sockets.",
+        stats.net_output_bytes,
+    );
+    counter(
+        &mut out,
+        "chilux_reads_processed_total",
+        "Read events served.",
+        stats.reads_processed,
+    );
+    counter(
+        &mut out,
+        "chilux_writes_processed_total",
+        "Write events served.",
+        stats.writes_processed,
+    );
+    gauge(
+        &mut out,
+        "chilux_db_keys",
+        "Live keys in the database.",
+        db.len(),
+    );
+    gauge(
+        &mut out,
+        "chilux_db_keys_expiring",
+        "Live keys with an expiration.",
+        db.expires_count(),
+    );
+    gauge(
+        &mut out,
+        "chilux_used_memory_bytes",
+        "Memory accounted to the data plane.",
+        used,
+    );
+    gauge(
+        &mut out,
+        "chilux_used_memory_rss_bytes",
+        "Resident set size of the process.",
+        rss,
+    );
+    gauge(
+        &mut out,
+        "chilux_used_memory_peak_bytes",
+        "Highest accounted memory since start.",
+        peak,
+    );
+    gauge(
+        &mut out,
+        "chilux_maxmemory_bytes",
+        "Configured memory limit (0 means unlimited).",
+        limit,
+    );
+    out.push_str("# HELP chilux_mem_fragmentation_ratio RSS divided by accounted memory.\n");
+    out.push_str("# TYPE chilux_mem_fragmentation_ratio gauge\n");
+    out.push_str(&format!("chilux_mem_fragmentation_ratio {frag:.2}\n"));
+    gauge(
+        &mut out,
+        "chilux_slowlog_length",
+        "Commands currently in the slow log.",
+        db.slowlog_len(),
+    );
+    out.push_str("# HELP chilux_mem_allocator_info Active global allocator.\n");
+    out.push_str("# TYPE chilux_mem_allocator_info gauge\n");
+    out.push_str(&format!(
+        "chilux_mem_allocator_info{{allocator=\"{}\"}} 1\n",
+        allocator_name()
+    ));
+    out.push_str("# HELP chilux_maxmemory_policy_info Configured eviction policy.\n");
+    out.push_str("# TYPE chilux_maxmemory_policy_info gauge\n");
+    out.push_str(&format!(
+        "chilux_maxmemory_policy_info{{policy=\"{}\"}} 1\n",
+        db.policy()
+    ));
+    out.push_str("# HELP chilux_process_cpu_seconds_total CPU time used by the process.\n");
+    out.push_str("# TYPE chilux_process_cpu_seconds_total counter\n");
+    out.push_str(&format!(
+        "chilux_process_cpu_seconds_total{{mode=\"user\"}} {user_cpu:.6}\n"
+    ));
+    out.push_str(&format!(
+        "chilux_process_cpu_seconds_total{{mode=\"system\"}} {sys_cpu:.6}\n"
+    ));
+    out
+}
+
+fn gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
+    out.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+    ));
+}
+
+fn counter(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
+    out.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+    ));
+}
+
+/// Name of the allocator selected at compile time.
+pub fn allocator_name() -> &'static str {
+    if cfg!(feature = "mimalloc-alloc") {
+        "mimalloc"
+    } else if cfg!(feature = "jemalloc-alloc") {
+        "jemalloc"
+    } else {
+        "system"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_requests() {
+        let db = Db::new(0);
+        let (status, body) = route(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", &db);
+        assert_eq!(status, "200 OK");
+        assert!(body.contains("chilux_up 1"));
+        assert!(body.contains("chilux_build_info{version=\"0.1.0\""));
+        assert!(body.contains("chilux_slowlog_length 0"));
+        assert!(body.contains("chilux_process_cpu_seconds_total{mode=\"user\"}"));
+
+        let (status, _) = route(b"GET / HTTP/1.1\r\n\r\n", &db);
+        assert_eq!(status, "200 OK");
+        let (status, _) = route(b"GET /nope HTTP/1.1\r\n\r\n", &db);
+        assert_eq!(status, "404 Not Found");
+        let (status, _) = route(b"garbage", &db);
+        assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn body_reports_live_counters() {
+        let db = Db::new(0);
+        db.add_commands(7);
+        db.add_net_input(11);
+        db.add_net_output(13);
+        db.add_write_event();
+        let body = body(&db);
+        assert!(
+            body.contains("chilux_total_commands_processed_total 7"),
+            "{body}"
+        );
+        assert!(body.contains("chilux_net_input_bytes_total 11"), "{body}");
+        assert!(body.contains("chilux_net_output_bytes_total 13"), "{body}");
+        assert!(body.contains("chilux_writes_processed_total 1"), "{body}");
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "chilux-fuzz"
+description = "Deterministic fuzz harness for the RESP parser, pipeline and command dispatcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "chilux-fuzz"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+chilux-proto = { path = "../chilux-proto" }
+chilux-server = { path = "../chilux-server", default-features = false }
+chilux-store = { path = "../chilux-store" }
