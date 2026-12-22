@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The image is built from the tagged commit; the binary is extracted from it,
       # so the release asset is exactly the statically linked executable.

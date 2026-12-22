@@ -20,6 +20,15 @@ Longer campaigns for parser or dispatcher changes. Crash inputs land in
 `cargo +nightly fuzz run <target> artifacts/<target>/<file>`. CI runs 20 seconds
 per target as a smoke check, not as coverage.
 
+`cargo-fuzz` defaults `--target` to the triple its own binary was built for, so
+a prebuilt (musl) install makes it build for static musl, which AddressSanitizer
+cannot link. Pass the host triple explicitly when that happens:
+
+```bash
+triple="$(rustc +nightly -vV | sed -n 's/^host: //p')"
+cargo +nightly fuzz run --target "$triple" parse -- -max_total_time=300
+```
+
 ## Sanitizers
 
 Nightly plus `rust-src` is required:

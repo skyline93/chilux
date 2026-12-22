@@ -28,7 +28,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The toolchain version comes from rust-toolchain.toml; do not repeat it here.
       - name: Install toolchain
@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: rustup show
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@nightly
 
@@ -88,9 +88,13 @@ jobs:
       - name: Fuzz targets
         run: |
           cd fuzz
-          for target in parse pipeline commands all; do
-            echo "::group::fuzz $target"
-            cargo +nightly fuzz run "$target" -- -max_total_time=20 -rss_limit_mb=2048
+          # cargo-fuzz defaults --target to the triple its own binary was built
+          # for, which is musl in the prebuilt release. AddressSanitizer cannot
+          # link against a static musl libc, so pass the host triple explicitly.
+          triple=$(rustc +nightly -vV | sed -n 's/^host: //p')
+          for name in parse pipeline commands all; do
+            echo "::group::fuzz $name"
+            cargo +nightly fuzz run --target "$triple" "$name" -- -max_total_time=20 -rss_limit_mb=2048
             echo "::endgroup::"
           done
 
@@ -101,7 +105,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build image
         run: docker build -t chilux:ci .
