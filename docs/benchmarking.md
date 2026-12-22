@@ -139,7 +139,7 @@ REDIS_HOST=127.0.0.1 REDIS_PORT=6379 bench/run.sh --server redis
 
 # 3) Start chilux.
 cargo run --release -- --port 6380
-CHILUX_HOST=127.0.0.1 CHILUX_PORT=6380 bench/run.sh --server chilux
+CHILUX_HOST=127.0.0.1 CHILUX_PORT=6380 bench/run.sh --target chilux
 
 # 4) Compare against Redis (matched by scenario id, with a ratio column).
 bench/report.py bench/results/<chilux-run> --baseline bench/results/<redis-run>

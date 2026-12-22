@@ -1,5 +1,7 @@
 # chilux
 
+English | [简体中文](README.zh-CN.md)
+
 [![CI](https://github.com/skyline93/chilux/actions/workflows/ci.yml/badge.svg)](https://github.com/skyline93/chilux/actions/workflows/ci.yml)
 
 chilux is a Redis-compatible in-memory key-value cache written in Rust, focused on

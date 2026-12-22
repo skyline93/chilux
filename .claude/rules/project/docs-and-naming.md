@@ -2,6 +2,8 @@
 
 - `docs/` holds formal, user-facing documentation. Write it in English and keep
   it consistent with the code.
+- The default README is English. Localized translations (for example
+  `README.zh-CN.md`) are allowed and must be linked from the top of both files.
 - `docs/decisions/` holds development notes, measurements and reports. The
   directory is ignored by git and must not be linked from tracked files.
   Development notes go there, not next to the code.
