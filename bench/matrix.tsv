@@ -30,5 +30,7 @@ base-mix-1k-p16	memtier	redis	mixed	1:1	1024	16	4	16	1000000	P:P	60	primary 1 KB
 base-mix-10k-p16	memtier	redis	mixed	1:1	10240	16	4	16	200000	P:P	60	large values, memcpy cost; 200k keys to stay near 10 GB
 base-conn-256	memtier	redis	get	0:1	32	16	4	64	1000000	P:P	60	256 connections, connection scaling
 base-zipf-1k-p16	memtier	redis	mixed	1:9	1024	16	4	16	1000000	G:G	60	non-uniform distribution
+persist-get-32-p16	memtier	chilux	get	0:1	32	16	16	4	1000000	P:P	60	64 connections over 16 generator threads; client CPU stays under 80% while persistence is measured
+persist-mix-1k-p16	memtier	chilux	mixed	1:1	1024	16	16	4	1000000	P:P	60	64 connections over 16 generator threads; primary persistence write-path metric
 smoke-get-32	redis-benchmark	redis	get	-	32	1	-	50	1000000	-	30	toolchain smoke test
 smoke-set-32	redis-benchmark	redis	set	-	32	1	-	50	1000000	-	30	toolchain smoke test

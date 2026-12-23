@@ -8,8 +8,9 @@ chilux 是用 Rust 编写的 Redis 兼容内存键值缓存,专注于低尾延�
 
 ## 项目状态
 
-v0.1 是首个版本,覆盖字符串数据类型、过期、淘汰、可观测性与打包。持久化、复制、事务、
-Pub/Sub、Lua 脚本、集群模式与非字符串数据类型尚未实现。
+v0.1.0 是首个版本。当前代码覆盖字符串数据类型、过期、淘汰、可观测性、打包、快照、
+追加日志与主从复制(后三者不在 0.1.0 标签中)。事务、Pub/Sub、Lua 脚本、集群模式与
+非字符串数据类型尚未实现。
 
 ## 环境要求
 
@@ -26,6 +27,9 @@ Pub/Sub、Lua 脚本、集群模式与非字符串数据类型尚未实现。
 - **可插拔事件循环后端**:Linux 上使用 `io_uring` 与 `epoll`,macOS 上使用 `kqueue`。
 - **分配器可选**:构建时选择 mimalloc(默认)或 jemalloc。
 - **可观测性**:Redis 风格的 `INFO` 各分区、`SLOWLOG`,以及 Prometheus `/metrics` 端点。
+- **持久化**:逐分片快照(`SAVE`、`BGSAVE`)与支持 `appendfsync always|everysec|no`
+  的追加日志,崩溃后可恢复。
+- **复制**:全量与部分重同步、`REPLICAOF`,支持手工提升为主。
 - **静态二进制**:可用 musl 构建自包含的 Linux 二进制,适合容器与最小化主机。
 
 ## 快速开始
@@ -74,14 +78,18 @@ chilux 通过命令行参数配置,`--flag value` 与 `--flag=value` 两种写�
 | `--slowlog-max-len N` | `128` | 慢日志最大条数 |
 | `--metrics-bind ADDR` | `127.0.0.1` | Prometheus 端点监听地址 |
 | `--metrics-port PORT` | `0`(关闭) | Prometheus 端点端口 |
+| `--dir PATH` | `.` | 快照与日志所在目录 |
+| `--appendonly yes\|no` | `no` | 开启追加日志 |
+| `--appendfsync POLICY` | `everysec` | `always`、`everysec` 或 `no` |
+| `--replicaof HOST PORT` | 无 | 启动时跟随主节点 |
 
 运行 `chilux --help` 查看完整列表;详见 [docs/configuration.md](docs/configuration.md)。
 
 ## 命令
 
 chilux 实现了 Redis 命令集中的一个聚焦子集,覆盖连接建立、字符串、计数器、键管理、
-TTL、扫描与服务端自省。事务、Lua 脚本、Pub/Sub、集群模式与非字符串数据类型不在
-v0.1 范围内。
+TTL、扫描、服务端自省、持久化与复制。事务、Lua 脚本、Pub/Sub、集群模式与非字符串
+数据类型不在当前范围内。
 
 支持的命令见 [docs/commands.md](docs/commands.md)。
 

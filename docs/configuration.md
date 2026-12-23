@@ -21,6 +21,17 @@ forms are accepted. Run `chilux --help` to print the flags for the installed ver
 | `--maxmemory SIZE` | `0` (unlimited) | Memory limit. Accepts a byte count or a `k`, `m`, `g` suffix (powers of 1024), case-insensitive; `kb`/`mb`/`gb` are also accepted. |
 | `--maxmemory-policy NAME` | `noeviction` | Behavior when the limit is reached. See [Eviction policies](#eviction-policies). |
 
+### Persistence and replication
+
+| Flag | Default | Description |
+|---|---|---|
+| `--dir PATH` | `.` | Directory for the snapshot and the journal. It must exist. |
+| `--dbfilename NAME` | `dump.chlx` | Snapshot file name inside `--dir`. |
+| `--appendonly yes\|no` | `no` | Enable the append-only journal. When the journal exists it is authoritative; otherwise an existing snapshot is loaded and written back out as a fresh journal. |
+| `--appendfilename NAME` | `appendonly.aof` | Journal file name inside `--dir`. |
+| `--appendfsync always\|everysec\|no` | `everysec` | `always` waits for an fsync before replying, `everysec` fsyncs once per second, `no` leaves flushing to the operating system. |
+| `--replicaof HOST PORT` | none | Follow a master at startup. `--replicaof no one` starts as a master. `--replicaof=HOST:PORT` is also accepted. |
+
 ### Observability
 
 | Flag | Default | Description |

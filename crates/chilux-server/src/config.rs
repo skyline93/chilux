@@ -4,6 +4,8 @@ use std::str::FromStr;
 use chilux_net::Backend;
 use chilux_store::EvictionPolicy;
 
+use crate::persist::FsyncPolicy;
+
 /// Server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -27,6 +29,18 @@ pub struct Config {
     pub metrics_bind: String,
     /// Prometheus endpoint port; `0` disables the endpoint.
     pub metrics_port: u16,
+    /// Directory holding the snapshot and the journal.
+    pub dir: String,
+    /// Snapshot file name.
+    pub dbfilename: String,
+    /// Enable the append-only journal.
+    pub appendonly: bool,
+    /// Journal file name.
+    pub appendfilename: String,
+    /// Journal fsync policy.
+    pub appendfsync: FsyncPolicy,
+    /// Follow this master at startup.
+    pub replicaof: Option<(String, u16)>,
     /// Print help and exit.
     pub show_help: bool,
     /// Print the version and exit.
@@ -46,6 +60,12 @@ impl Default for Config {
             slowlog_max_len: 128,
             metrics_bind: "127.0.0.1".to_owned(),
             metrics_port: 0,
+            dir: ".".to_owned(),
+            dbfilename: "dump.chlx".to_owned(),
+            appendonly: false,
+            appendfilename: "appendonly.aof".to_owned(),
+            appendfsync: FsyncPolicy::EverySec,
+            replicaof: None,
             show_help: false,
             show_version: false,
         }
@@ -98,6 +118,7 @@ impl Config {
                 return Err(ConfigError::UnknownFlag(flag));
             }
 
+            let has_inline = inline.is_some();
             let value = match inline {
                 Some(value) => value,
                 None => it
@@ -132,6 +153,23 @@ impl Config {
                 "--slowlog-max-len" => cfg.slowlog_max_len = parse_usize(&flag, &value)?,
                 "--metrics-bind" => cfg.metrics_bind = value,
                 "--metrics-port" => cfg.metrics_port = parse_u16(&flag, &value)?,
+                "--dir" => cfg.dir = value,
+                "--dbfilename" => cfg.dbfilename = value,
+                "--appendfilename" => cfg.appendfilename = value,
+                "--appendonly" => {
+                    cfg.appendonly = parse_bool(&flag, &value)?;
+                }
+                "--appendfsync" => {
+                    cfg.appendfsync =
+                        FsyncPolicy::parse(&value).ok_or(ConfigError::InvalidValue {
+                            flag,
+                            value,
+                            reason: "expected `always`, `everysec` or `no`",
+                        })?;
+                }
+                "--replicaof" => {
+                    cfg.replicaof = parse_replicaof(&flag, &value, has_inline, &mut it)?;
+                }
                 other => return Err(ConfigError::UnknownFlag(other.to_owned())),
             }
         }
@@ -167,6 +205,12 @@ fn is_value_flag(flag: &str) -> bool {
             | "--slowlog-max-len"
             | "--metrics-bind"
             | "--metrics-port"
+            | "--dir"
+            | "--dbfilename"
+            | "--appendonly"
+            | "--appendfilename"
+            | "--appendfsync"
+            | "--replicaof"
     )
 }
 
@@ -227,6 +271,70 @@ fn parse_usize(flag: &str, value: &str) -> Result<usize, ConfigError> {
     })
 }
 
+fn parse_bool(flag: &str, value: &str) -> Result<bool, ConfigError> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(true),
+        "no" | "false" | "0" | "off" => Ok(false),
+        _ => Err(ConfigError::InvalidValue {
+            flag: flag.to_owned(),
+            value: value.to_owned(),
+            reason: "expected `yes` or `no`",
+        }),
+    }
+}
+
+fn parse_replicaof<I: Iterator<Item = String>>(
+    flag: &str,
+    value: &str,
+    has_inline: bool,
+    it: &mut I,
+) -> Result<Option<(String, u16)>, ConfigError> {
+    if value.eq_ignore_ascii_case("no") {
+        let second = it
+            .next()
+            .ok_or_else(|| ConfigError::MissingValue(flag.to_owned()))?;
+        if second.eq_ignore_ascii_case("one") {
+            return Ok(None);
+        }
+        return Err(ConfigError::InvalidValue {
+            flag: flag.to_owned(),
+            value: format!("{value} {second}"),
+            reason: "expected `no one`",
+        });
+    }
+
+    let (host, port) = if let Some((host, port)) = value.rsplit_once(':') {
+        (host.to_owned(), port.to_owned())
+    } else if has_inline {
+        return Err(ConfigError::InvalidValue {
+            flag: flag.to_owned(),
+            value: value.to_owned(),
+            reason: "expected `host:port`",
+        });
+    } else {
+        let port = it
+            .next()
+            .ok_or_else(|| ConfigError::MissingValue(flag.to_owned()))?;
+        (value.to_owned(), port)
+    };
+    if host.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            flag: flag.to_owned(),
+            value: value.to_owned(),
+            reason: "empty host",
+        });
+    }
+    let port = parse_u16(flag, &port)?;
+    if port == 0 {
+        return Err(ConfigError::InvalidValue {
+            flag: flag.to_owned(),
+            value: port.to_string(),
+            reason: "port must be 1-65535",
+        });
+    }
+    Ok(Some((host, port)))
+}
+
 fn parse_i64(flag: &str, value: &str) -> Result<i64, ConfigError> {
     value.parse().map_err(|_| ConfigError::InvalidValue {
         flag: flag.to_owned(),
@@ -254,6 +362,12 @@ OPTIONS:
   --slowlog-max-len <N>           Maximum number of slow-log entries, default 128
   --metrics-bind <ADDR>           Prometheus endpoint address, default 127.0.0.1
   --metrics-port <PORT>           Prometheus endpoint port; 0 = disabled, default 0
+  --dir <PATH>                    Directory for the snapshot and journal, default .
+  --dbfilename <NAME>             Snapshot file name, default dump.chlx
+  --appendonly <yes|no>           Enable the append-only journal, default no
+  --appendfilename <NAME>         Journal file name, default appendonly.aof
+  --appendfsync <POLICY>          always|everysec|no, default everysec
+  --replicaof <HOST> <PORT>       Follow a master at startup
   -h, --help                      Print this help
   -V, --version                   Print the version
 ",
@@ -388,5 +502,52 @@ mod tests {
         assert_eq!(parse_size("2g").unwrap(), 2 * 1024 * 1024 * 1024);
         assert!(parse_size("g").is_err());
         assert!(parse_size("12x").is_err());
+    }
+    #[test]
+    fn parses_persistence_and_replication_flags() {
+        let cfg = parse(&[
+            "--dir",
+            "/var/lib/chilux",
+            "--dbfilename",
+            "cache.chlx",
+            "--appendonly",
+            "yes",
+            "--appendfilename",
+            "journal.aof",
+            "--appendfsync",
+            "always",
+            "--replicaof",
+            "127.0.0.1",
+            "6390",
+        ])
+        .unwrap();
+        assert_eq!(cfg.dir, "/var/lib/chilux");
+        assert_eq!(cfg.dbfilename, "cache.chlx");
+        assert!(cfg.appendonly);
+        assert_eq!(cfg.appendfilename, "journal.aof");
+        assert_eq!(cfg.appendfsync, FsyncPolicy::Always);
+        assert_eq!(cfg.replicaof, Some(("127.0.0.1".to_owned(), 6390)));
+
+        let inline = parse(&["--replicaof=master.local:7000"]).unwrap();
+        assert_eq!(inline.replicaof, Some(("master.local".to_owned(), 7000)));
+
+        let none = parse(&["--replicaof", "no", "one"]).unwrap();
+        assert_eq!(none.replicaof, None);
+    }
+
+    #[test]
+    fn rejects_invalid_persistence_values() {
+        assert!(matches!(
+            parse(&["--appendonly", "maybe"]),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse(&["--appendfsync", "sometimes"]),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            parse(&["--replicaof", "host"]),
+            Err(ConfigError::MissingValue(_))
+        ));
     }
 }

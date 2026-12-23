@@ -945,3 +945,36 @@ fn config_slowlog_settings() {
     assert_eq!(db.slowlog_max_len(), 5);
     assert!(s(&cmd(&mut db, &mut ctx, "CONFIG SET slowlog-max-len -1")).starts_with("-ERR"));
 }
+
+#[test]
+fn persistence_commands_report_missing_configuration() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "SAVE")),
+        "-ERR persistence is not configured\r\n"
+    );
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "BGSAVE")),
+        "-ERR persistence is not configured\r\n"
+    );
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "LASTSAVE")), ":0\r\n");
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "PSYNC ? -1")),
+        "-ERR replication is not configured\r\n"
+    );
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "REPLICAOF no one")),
+        "-ERR replication is not configured\r\n"
+    );
+}
+
+#[test]
+fn info_reports_persistence_and_replication_sections() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    let persistence = s(&cmd(&mut db, &mut ctx, "INFO persistence"));
+    assert!(persistence.contains("aof_enabled:0"));
+    assert!(persistence.contains("rdb_last_bgsave_status:ok"));
+    let replication = s(&cmd(&mut db, &mut ctx, "INFO replication"));
+    assert!(replication.contains("role:master"));
+    assert!(replication.contains("connected_slaves:0"));
+}

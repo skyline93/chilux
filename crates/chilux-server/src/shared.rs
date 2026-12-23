@@ -124,7 +124,7 @@ impl Worker {
 }
 
 /// Start the shared-mode server and block until a shutdown signal arrives.
-pub fn run(cfg: &Config, backend: Backend) -> io::Result<()> {
+pub fn run(cfg: &Config, backend: Backend, db: Arc<Db>) -> io::Result<()> {
     let nthreads = cfg.resolved_threads().max(1);
 
     let addr = format!("{}:{}", cfg.bind, cfg.port)
@@ -141,18 +141,8 @@ pub fn run(cfg: &Config, backend: Backend) -> io::Result<()> {
     // `sigwait`.
     block_quit_signals();
 
-    // A single copy of the data; the memory budget is split across segments and still adds up
-    // to `--maxmemory`.
-    //
-    // The segment count does not follow the thread count: segment locks are cross-core shared
-    // cache lines, and too few segments make threads fight over the same lock words. The
-    // default is eight segments per thread; `CHILUX_SEGMENTS` overrides it.
-    let nsegs = segment_count(nthreads);
-    let db = Db::sharded(cfg.maxmemory, nsegs);
-    db.set_policy(cfg.maxmemory_policy);
-    db.set_port(cfg.port);
-    db.set_threads(nthreads);
-    let db = Arc::new(db);
+    // The database was opened by `main` (and recovered) before the listener was bound.
+    let nsegs = db.segment_count();
     crate::metrics::configure(&db, cfg, evloop::backend_name(backend))?;
     let net = NetConfig::default();
 
@@ -372,7 +362,7 @@ fn accept_loop(
 /// any two threads collide with probability 1/n and every collision moves that cache line to
 /// another core; more segments keep almost every operation on its own lock word and a
 /// smaller table.
-fn segment_count(nthreads: usize) -> usize {
+pub(crate) fn segment_count(nthreads: usize) -> usize {
     std::env::var("CHILUX_SEGMENTS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())

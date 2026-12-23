@@ -32,6 +32,7 @@ use crate::config::Config;
 use crate::dispatch::{ConnCtx, Db};
 use crate::evloop::{self, EventLoop, Waker};
 use crate::pipeline::{PROTOCOL_TOO_BIG, process_buffer};
+use crate::replication::{DRAIN_CHUNK, PsyncRequest, ReplicaSink};
 use chilux_net::{Conn, NetConfig};
 
 /// Connection token (connection index within this core). 0 is reserved for the listening socket.
@@ -105,12 +106,14 @@ struct Client {
     ctx: ConnCtx,
     /// Whether `WRITABLE` is currently registered.
     want_write: bool,
+    /// Output-only replication mailbox after `PSYNC`.
+    replica: Option<Arc<ReplicaSink>>,
 }
 
 impl Server {
     /// Bind the address and register the listening socket. Used by the single-threaded
     /// server path (`--threads 1`); the shared-store path accepts connections in `shared`.
-    pub fn bind(cfg: &Config) -> io::Result<Self> {
+    pub fn bind(cfg: &Config, db: Arc<Db>) -> io::Result<Self> {
         let addr = format!("{}:{}", cfg.bind, cfg.port)
             .to_socket_addrs()?
             .next()
@@ -119,16 +122,11 @@ impl Server {
         let mut poll = evloop::new()?;
         poll.set_interest(AsRawFd::as_raw_fd(&listener), LISTENER, true, false);
 
-        let db = Db::new(cfg.maxmemory);
-        db.set_policy(cfg.maxmemory_policy);
-        db.set_port(cfg.port);
-        db.set_threads(1);
-
         Ok(Self {
             poll,
             listener: Some(listener),
             net: NetConfig::default(),
-            db: Arc::new(db),
+            db,
             clients: Vec::new(),
             next_token: 1,
             id_base: 0,
@@ -193,6 +191,8 @@ impl Server {
         loop {
             // Attach connections handed over by the acceptor first (usually zero).
             self.drain_inbox();
+            // Move replication output into connection write buffers and flush it.
+            self.drain_replicas();
             // Refresh the coarse clock once per round; the command hot path only reads the cached value.
             self.db.tick();
             self.db.drain_local_stats();
@@ -331,6 +331,7 @@ impl Server {
             conn: Conn::new(&self.net),
             ctx,
             want_write: false,
+            replica: None,
         });
         self.db.connection_opened();
     }
@@ -395,10 +396,82 @@ impl Server {
         // Borrow the read buffer (read-only) and write buffer (writable) together: replies go
         // straight into the connection's write buffer, avoiding an intermediate buffer and a
         // full copy (an expensive copy for large values).
+        if client.replica.is_some() {
+            // Replication links are output-only in this implementation: discard anything
+            // the peer sends (REPLCONF ACK and the like).
+            let len = client.conn.read_buf().len();
+            client.conn.consume(len);
+            return true;
+        }
+
         let (buf, wbuf) = client.conn.split();
         let (off, ok) = process_buffer(&self.db, &mut client.ctx, buf, wbuf);
         client.conn.consume(off);
+        let psync = client.ctx.psync.take();
+        if let Some(req) = psync {
+            self.start_replica(token, req);
+        }
         ok
+    }
+
+    /// Turn a connection that sent `PSYNC` into a replication sink.
+    fn start_replica(&mut self, token: Token, req: PsyncRequest) {
+        let sink = ReplicaSink::new(self.poll.waker());
+        let Some(replication) = self.db.replication() else {
+            if let Some(Some(client)) = self.clients.get_mut(token as usize) {
+                client
+                    .conn
+                    .write_buf()
+                    .extend_from_slice(b"-ERR replication is not configured\r\n");
+            }
+            return;
+        };
+        match replication.serve_psync(req, Arc::clone(&sink)) {
+            Ok(()) => {
+                if let Some(Some(client)) = self.clients.get_mut(token as usize) {
+                    client.replica = Some(sink);
+                }
+            }
+            Err(err) => {
+                if let Some(Some(client)) = self.clients.get_mut(token as usize) {
+                    let msg = format!("-ERR {err}\r\n");
+                    client.conn.write_buf().extend_from_slice(msg.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Drain replication mailboxes into the connections' write buffers.
+    fn drain_replicas(&mut self) {
+        let mut again = false;
+        for token in 1..self.clients.len() {
+            let token = token as Token;
+            let drained = {
+                let Some(Some(client)) = self.clients.get_mut(token as usize) else {
+                    continue;
+                };
+                let Some(sink) = &client.replica else {
+                    continue;
+                };
+                if client.conn.over_high_water() {
+                    continue;
+                }
+                let moved = sink.drain_into(client.conn.write_buf(), DRAIN_CHUNK);
+                (moved, sink.is_closed() && sink.is_empty(), !sink.is_empty())
+            };
+            if drained.0 > 0 {
+                let _ = self.flush(token);
+                self.update_interest(token);
+            }
+            if drained.1 {
+                self.close(token);
+            } else if drained.2 {
+                again = true;
+            }
+        }
+        if again {
+            let _ = self.waker().wake();
+        }
     }
 
     /// Event-loop diagnostic counters: `(poll calls, total nanoseconds, empty returns, empty-return nanoseconds)`.
@@ -440,6 +513,9 @@ impl Server {
     /// Best-effort send of any remaining replies, then close the connection.
     fn close(&mut self, token: Token) {
         if let Some(mut client) = self.clients.get_mut(token as usize).and_then(Option::take) {
+            if let Some(sink) = &client.replica {
+                sink.close();
+            }
             self.db.connection_closed();
             let _ = client.conn.flush_to(&mut client.stream);
             let _ = client.stream.shutdown(Shutdown::Both);

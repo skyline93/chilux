@@ -45,6 +45,7 @@ use crate::config::Config;
 use crate::dispatch::{ConnCtx, Db};
 use crate::evloop::{self, uring};
 use crate::pipeline::{PROTOCOL_TOO_BIG, process_buffer};
+use crate::replication::{DRAIN_CHUNK, PsyncRequest, ReplicaSink};
 use crate::server::NewConn;
 
 /// Submission/completion queue entries. Enough to hold one pending recv for each of 1000 connections.
@@ -171,6 +172,8 @@ struct Client {
     closing: bool,
     /// `shutdown(SHUT_RD)` has been called; waiting for the pending multishot recv to return 0 bytes.
     rd_shutdown: bool,
+    /// Output-only replication mailbox after `PSYNC`.
+    replica: Option<Arc<ReplicaSink>>,
 }
 
 /// Data-plane event loop. In single-threaded mode it accepts itself; in shared mode it takes connections from the inbox.
@@ -203,7 +206,7 @@ pub struct Server {
 
 impl Server {
     /// Single-threaded mode: bind the port with a dedicated `Db`.
-    pub fn bind(cfg: &Config) -> io::Result<Self> {
+    pub fn bind(cfg: &Config, db: Arc<Db>) -> io::Result<Self> {
         let addr = format!("{}:{}", cfg.bind, cfg.port)
             .to_socket_addrs()?
             .next()
@@ -211,20 +214,8 @@ impl Server {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
 
-        let db = Db::new(cfg.maxmemory);
-        db.set_policy(cfg.maxmemory_policy);
-        db.set_port(cfg.port);
-        db.set_threads(1);
-
         let waker = uring::Waker::new()?;
-        Self::create(
-            Some(listener),
-            Arc::new(db),
-            NetConfig::default(),
-            0,
-            None,
-            waker,
-        )
+        Self::create(Some(listener), db, NetConfig::default(), 0, None, waker)
     }
 
     /// Shared mode: the data plane is shared with the other threads and connections are delivered by the acceptor thread.
@@ -299,6 +290,7 @@ impl Server {
 
         loop {
             self.drain_inbox();
+            self.drain_replicas();
             // Coarse clock, stats, and active expiry, on the same cadence as the readiness backend.
             self.db.tick();
             self.db.drain_local_stats();
@@ -481,6 +473,7 @@ impl Server {
             recv_armed: false,
             closing: false,
             rd_shutdown: false,
+            replica: None,
         });
         self.db.connection_opened();
         self.maybe_arm_recv(idx);
@@ -577,14 +570,83 @@ impl Server {
 
     /// Parse and execute complete commands in the read buffer; a protocol error switches to closing.
     fn process(&mut self, idx: usize) {
-        let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) else {
+        let (ok, psync) = {
+            let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) else {
+                return;
+            };
+            if client.replica.is_some() {
+                let len = client.conn.read_buf().len();
+                client.conn.consume(len);
+                return;
+            }
+            let (buf, wbuf) = client.conn.split();
+            let (off, ok) = process_buffer(&self.db, &mut client.ctx, buf, wbuf);
+            client.conn.consume(off);
+            (ok, client.ctx.psync.take())
+        };
+        if !ok {
+            if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                client.closing = true;
+            }
+        }
+        if let Some(req) = psync {
+            self.start_replica(idx, req);
+        }
+    }
+
+    /// Turn a connection that sent `PSYNC` into a replication sink.
+    fn start_replica(&mut self, idx: usize, req: PsyncRequest) {
+        let sink = ReplicaSink::new(evloop::Waker::Uring(self.waker));
+        let replication = self.db.replication().cloned();
+        let Some(replication) = replication else {
+            if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                client
+                    .conn
+                    .write_buf()
+                    .extend_from_slice(b"-ERR replication is not configured\r\n");
+            }
             return;
         };
-        let (buf, wbuf) = client.conn.split();
-        let (off, ok) = process_buffer(&self.db, &mut client.ctx, buf, wbuf);
-        client.conn.consume(off);
-        if !ok {
-            client.closing = true;
+        match replication.serve_psync(req, Arc::clone(&sink)) {
+            Ok(()) => {
+                if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                    client.replica = Some(sink);
+                }
+            }
+            Err(err) => {
+                if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                    let msg = format!("-ERR {err}\r\n");
+                    client.conn.write_buf().extend_from_slice(msg.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Drain replication mailboxes into connection write buffers.
+    fn drain_replicas(&mut self) {
+        for idx in 0..self.clients.len() {
+            let drained = {
+                let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) else {
+                    continue;
+                };
+                let Some(sink) = &client.replica else {
+                    continue;
+                };
+                if client.conn.over_high_water() {
+                    continue;
+                }
+                let moved = sink.drain_into(client.conn.write_buf(), DRAIN_CHUNK);
+                (moved, sink.is_closed() && sink.is_empty())
+            };
+            if drained.0 > 0 {
+                self.maybe_send(idx);
+            }
+            if drained.1 {
+                if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                    client.closing = true;
+                }
+                self.maybe_finish_close(idx);
+            }
         }
     }
 
@@ -694,6 +756,9 @@ impl Server {
 
     fn close(&mut self, idx: usize) {
         if let Some(client) = self.clients[idx].take() {
+            if let Some(sink) = &client.replica {
+                sink.close();
+            }
             self.db.connection_closed();
             let _ = client.stream.shutdown(Shutdown::Both);
             self.free.push(idx);
@@ -894,7 +959,11 @@ mod tests {
                     threads: 1,
                     ..Config::default()
                 };
-                let mut server = match Server::bind(&cfg) {
+                let db = Arc::new(Db::new(cfg.maxmemory));
+                db.set_policy(cfg.maxmemory_policy);
+                db.set_port(cfg.port);
+                db.set_threads(1);
+                let mut server = match Server::bind(&cfg, db) {
                     Ok(server) => server,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));

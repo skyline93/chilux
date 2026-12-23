@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Snapshots (`SAVE`, `BGSAVE`, `LASTSAVE`) in a versioned, CRC32C-checked shard format,
+  written without `fork` and installed with an atomic rename.
+- Append-only journal with `appendfsync always|everysec|no`, group commit, startup replay
+  and truncation of a torn tail after a crash.
+- Replication with full synchronisation, an incremental command stream, a retained backlog
+  for partial resynchronisation, `REPLICAOF` and manual promotion.
+- Persistence and replication fields in `INFO`, plus configuration flags for the data
+  directory, snapshot, journal and master address.
+- Crash-consistency and replication checks under `tests/persistence/`.
+
 ## [0.1.0] - 2026-12-22
 
 Initial release.
