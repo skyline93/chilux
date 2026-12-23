@@ -106,6 +106,12 @@ pub fn process_buffer(db: &Db, ctx: &mut ConnCtx, buf: &[u8], wbuf: &mut Vec<u8>
         }
         db.add_commands(executed);
 
+        // PSYNC hands the raw connection to the replication path; nothing else in this
+        // buffer may be parsed as an ordinary command.
+        if ctx.psync.is_some() {
+            break 'outer;
+        }
+
         if let Some(e) = parse_err {
             // Commands parsed before the error already have their replies queued in order;
             // the error reply follows them.

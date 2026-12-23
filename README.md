@@ -9,8 +9,9 @@ low tail latency, multi-core throughput and compact per-key memory usage.
 
 ## Project status
 
-v0.1 is the first release. It covers the string data type, expiry, eviction,
-observability and packaging. Persistence, replication, transactions, Pub/Sub, Lua
+v0.1.0 was the first release. The current tree covers the string data type, expiry,
+eviction, observability, packaging, snapshots, an append-only journal and master-replica
+replication (the last three are not in the 0.1.0 tag). Transactions, Pub/Sub, Lua
 scripting, cluster mode and non-string data types are not implemented yet.
 
 ## Requirements
@@ -29,6 +30,9 @@ scripting, cluster mode and non-string data types are not implemented yet.
 - **Allocator selection**: mimalloc (default) or jemalloc at build time.
 - **Observability**: Redis-style `INFO` sections, `SLOWLOG`, and a Prometheus `/metrics`
   endpoint.
+- **Persistence**: shard-by-shard snapshots (`SAVE`, `BGSAVE`) and an append-only journal
+  with `appendfsync always|everysec|no` and crash recovery.
+- **Replication**: full and partial synchronisation, `REPLICAOF`, and manual promotion.
 - **Static binary**: builds as a self-contained Linux binary with musl for containers and
   minimal hosts.
 
@@ -51,7 +55,7 @@ redis-cli -p 6379 PING
 
 ```bash
 docker build -t chilux .
-docker run --rm -p 6379:6379 chilux
+docker run --rm -p 6379:6379 -v chilux-data:/data chilux --dir /data --appendonly yes
 ```
 
 ### Benchmark
@@ -80,6 +84,10 @@ accepted.
 | `--slowlog-max-len N` | `128` | Maximum slow-log entries |
 | `--metrics-bind ADDR` | `127.0.0.1` | Address for the Prometheus endpoint |
 | `--metrics-port PORT` | `0` (disabled) | Port for the Prometheus endpoint |
+| `--dir PATH` | `.` | Directory for snapshots and the journal |
+| `--appendonly yes\|no` | `no` | Enable the append-only journal |
+| `--appendfsync POLICY` | `everysec` | `always`, `everysec` or `no` |
+| `--replicaof HOST PORT` | none | Follow a master at startup |
 
 Run `chilux --help` for the complete list. See
 [docs/configuration.md](docs/configuration.md) for details.
@@ -87,9 +95,9 @@ Run `chilux --help` for the complete list. See
 ## Commands
 
 chilux implements a focused subset of the Redis command set covering connection setup,
-strings, counters, key management, TTL, scanning, and server introspection. Transactions,
-Lua scripting, Pub/Sub, cluster mode and non-string data types are not part of the v0.1
-scope.
+strings, counters, key management, TTL, scanning, server introspection, persistence and
+replication. Transactions, Lua scripting, Pub/Sub, cluster mode and non-string data types
+are not part of the current scope.
 
 See [docs/commands.md](docs/commands.md) for the supported command reference.
 

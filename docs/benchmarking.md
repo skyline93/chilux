@@ -208,3 +208,37 @@ bench/run.sh --server redis
 
 should obtain numbers within 10% of a published run. If not, the environment specification is
 missing something: fix the documentation before tuning the code.
+
+## 9. Persistence and replication measurements
+
+Persistence changes the write path, so a run with `--appendonly yes` is not comparable with
+a run without it. Record all of the following next to every persistence number:
+
+- the `--appendfsync` policy (`always`, `everysec` or `no`) and whether the journal was on;
+- the data directory and whether it was on the same filesystem as the benchmark;
+- the journal size before and after the run;
+- the load generator's client CPU, as for every other row.
+
+Use the same binary, machine and day for the baseline (`--appendonly no`) and each policy,
+and run them back to back. `always` fsyncs once per write batch, so its single-request
+throughput is bounded by the storage device; state the device. `everysec` may show a
+burst of write-back latency once per second. A snapshot taken during a run (`BGSAVE`) is a
+separate variable: either keep snapshots out of the run or report their timing and size.
+
+For replication, record the replica's `INFO replication` offset and link status at the
+start and end of the measurement, and report the lag distribution from the same monitor
+that produced the throughput numbers. A replica that is still receiving its full snapshot
+is not yet a valid measurement point.
+
+`bench/persistence.sh` runs the 32 B GET (`persist-get-32-p16`) and 1 KB mixed (`persist-mix-1k-p16`) rows
+against each policy with a fresh data directory per mode; it delegates to `bench/run.sh`,
+so the raw output, client CPU and void-row rules are unchanged:
+
+```bash
+cargo build --release
+bench/persistence.sh --duration 20 --threads 4 --port 6380
+```
+
+Read the resulting `summary.md` per mode and state the fsync policy, device and journal
+size with the numbers. The journal is append-only in this version; note its growth when a
+run spans a large preload.

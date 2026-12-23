@@ -10,13 +10,19 @@
 use core::time::Duration;
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chilux_proto::{Command, RespVersion, Writer};
 use chilux_store::{Entry, EvictionPolicy, OutOfMemory, ReadGuard, SegLock, Table};
 use chilux_time::Wheel;
+use crossbeam_channel::Receiver;
 
+use crate::persist::{
+    LogEntry, LogHandle, LogMsg, Persistence, Record, expire_to_unix, expire_to_unix_at, wait_ack,
+};
+use crate::replication::{PsyncRequest, Replication};
 use crate::slowlog::Slowlog;
 
 /// Error reply when memory is over the limit under `noeviction`.
@@ -34,6 +40,9 @@ const ACTIVE_EXPIRE_BUDGET: usize = 200;
 /// Minimum interval between active-expire scans (milliseconds).
 const ACTIVE_EXPIRE_INTERVAL_MS: u64 = 100;
 
+/// Slots copied per lock acquisition while a snapshot iterates a shard.
+const SNAPSHOT_BATCH_SLOTS: usize = 64;
+
 /// Mutable per-connection state (protocol version, name, and so on).
 #[derive(Debug, Clone)]
 pub struct ConnCtx {
@@ -49,6 +58,8 @@ pub struct ConnCtx {
     pub local: String,
     /// Set after `QUIT`: the connection closes once the reply is written.
     pub closing: bool,
+    /// Set by `PSYNC`: the event loop takes over the connection after dispatch returns.
+    pub psync: Option<PsyncRequest>,
 }
 
 impl ConnCtx {
@@ -61,6 +72,7 @@ impl ConnCtx {
             peer,
             local,
             closing: false,
+            psync: None,
         }
     }
 }
@@ -81,15 +93,55 @@ struct Segment {
     wheel: Wheel<Timer>,
     /// TTL count shared by the whole database; the event loop uses it to decide whether short-timeout polling is needed.
     expires: Arc<AtomicUsize>,
+    /// Index inside `Db::segs`, stamped on journal records.
+    index: u32,
+    /// Next sequence number for the journal.
+    next_seq: u64,
+    /// Journal sink; `None` until persistence is enabled.
+    log: Option<LogHandle>,
 }
 
 impl Segment {
-    fn new(limit: usize, hasher: ahash::RandomState, expires: Arc<AtomicUsize>) -> Self {
+    fn new(
+        limit: usize,
+        hasher: ahash::RandomState,
+        expires: Arc<AtomicUsize>,
+        index: u32,
+    ) -> Self {
         Self {
             table: Table::with_hasher(limit, hasher),
             wheel: Wheel::new(0),
             expires,
+            index,
+            next_seq: 0,
+            log: None,
         }
+    }
+
+    /// Append an absolute effect to the journal while the segment lock is held.
+    ///
+    /// Returns the acknowledgement receiver under `appendfsync always`; the caller waits
+    /// after releasing the lock.
+    fn log(&mut self, record: Record) -> Option<Receiver<()>> {
+        let handle = self.log.as_ref()?;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let (ack, rx) = if handle.durable {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let msg = LogMsg::Entry(LogEntry {
+            seg: self.index,
+            seq,
+            record,
+            ack,
+        });
+        if handle.tx.send(msg).is_err() {
+            return None;
+        }
+        rx
     }
 
     /// Attach a timing-wheel node to the current entry.
@@ -178,7 +230,10 @@ impl Segment {
                     let Some(victim) = self.table.evict(policy, now_secs, EVICTION_SAMPLES) else {
                         return Err(OutOfMemory);
                     };
+                    let victim_key = victim.key().to_vec();
                     self.disarm(&victim);
+                    drop(victim);
+                    self.log(Record::Del { key: victim_key });
                     evicted += 1;
                 }
             }
@@ -218,6 +273,10 @@ impl Segment {
         }
     }
 }
+
+/// One shard's live records for a snapshot or full synchronisation:
+/// `(key, value, absolute Unix expiry)`.
+pub type ShardRecords = Vec<(Vec<u8>, Vec<u8>, u64)>;
 
 /// Memory breakdown for `INFO memory` (bytes).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -276,6 +335,8 @@ pub struct Db {
     sample_ms: AtomicU64,
     instant_ops: AtomicU64,
     run_id: String,
+    persistence: OnceLock<Arc<Persistence>>,
+    logging: AtomicBool,
 }
 
 /// A read value: holds the read lock of its segment, so no writer can free the
@@ -361,7 +422,14 @@ impl Db {
         let expires = Arc::new(AtomicUsize::new(0));
         let run_id = make_run_id(&hasher);
         let segs = (0..n)
-            .map(|_| SegLock::new(Segment::new(per, hasher.clone(), Arc::clone(&expires))))
+            .map(|i| {
+                SegLock::new(Segment::new(
+                    per,
+                    hasher.clone(),
+                    Arc::clone(&expires),
+                    i as u32,
+                ))
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -395,6 +463,8 @@ impl Db {
             sample_ms: AtomicU64::new(0),
             instant_ops: AtomicU64::new(0),
             run_id,
+            persistence: OnceLock::new(),
+            logging: AtomicBool::new(false),
         }
     }
 
@@ -404,6 +474,225 @@ impl Db {
         } else {
             (limit / nsegs).max(1)
         }
+    }
+
+    /// Number of shards.
+    pub fn segment_count(&self) -> usize {
+        self.segs.len()
+    }
+
+    /// Attach the persistence state once the database object is shared.
+    pub(crate) fn set_persistence(&self, persistence: Arc<Persistence>) {
+        let _ = self.persistence.set(persistence);
+    }
+
+    /// Persistence state, when startup attached it.
+    pub fn persistence(&self) -> Option<&Arc<Persistence>> {
+        self.persistence.get()
+    }
+
+    /// Replication hub, when persistence is attached.
+    pub fn replication(&self) -> Option<&Arc<Replication>> {
+        self.persistence.get().map(|p| &p.repl)
+    }
+
+    /// Start journaling every mutation.
+    ///
+    /// Every segment lock is taken, so no write can observe the switch halfway: a mutation
+    /// either happened before (and is covered by the snapshot a new replica is about to
+    /// receive) or after (and is journaled).
+    pub(crate) fn enable_logging(&self) {
+        let Some(persistence) = self.persistence.get() else {
+            return;
+        };
+        if self
+            .logging
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let handle = LogHandle {
+            tx: persistence.tx.clone(),
+            durable: persistence.durable,
+        };
+        let mut guards: Vec<_> = self.segs.iter().map(|s| s.write()).collect();
+        for guard in guards.iter_mut() {
+            guard.log = Some(handle.clone());
+        }
+        let next: Vec<u64> = guards.iter().map(|guard| guard.next_seq).collect();
+        let _ = persistence.tx.send(LogMsg::Reset { next });
+        drop(guards);
+    }
+
+    /// Whether mutations are being journaled.
+    pub fn logging_enabled(&self) -> bool {
+        self.logging.load(Ordering::Acquire)
+    }
+
+    /// Record a journal sequence number restored by replay.
+    pub(crate) fn note_log_seq(&self, seg: u32, seq: u64) {
+        if let Some(segment) = self.segs.get(seg as usize) {
+            let mut guard = segment.write();
+            guard.next_seq = guard.next_seq.max(seq.saturating_add(1));
+        }
+    }
+
+    /// Copy one shard for a snapshot or a full synchronisation.
+    ///
+    /// `next_seq` is sampled before the scan: every mutation with a lower sequence is
+    /// reflected in `records`, so a replication stream can resume from it. Mutations made
+    /// during the scan have a sequence at or above `next_seq` and are streamed, which also
+    /// corrects any value copied before an in-flight overwrite.
+    pub fn snapshot_shard(&self, shard: usize) -> (u64, ShardRecords) {
+        let Some(seg) = self.segs.get(shard) else {
+            return (0, Vec::new());
+        };
+        let now = self.now_ms();
+        let wall_now = crate::persist::wall_now_ms_u64();
+
+        // Read a few slots per lock instead of holding the shard for the whole copy.
+        // Scanning downward is safe against linear-probing with backward-shift deletion:
+        // deleted entries move toward lower indices, which are scanned later; insertion
+        // does not move existing entries. A table growth changes `slot_count`, which is
+        // detected per batch and restarts the shard. A key inserted during the scan may or
+        // may not be captured, but its mutation has a sequence at or above `next_seq` and
+        // is streamed to replicas; snapshots are deliberately shard-fuzzy, not a global
+        // point in time.
+        for _ in 0..16 {
+            let (slots, next_seq, len) = {
+                let guard = seg.read();
+                (guard.table.slot_count(), guard.next_seq, guard.table.len())
+            };
+            if slots == 0 {
+                return (next_seq, Vec::new());
+            }
+            let mut records = Vec::with_capacity(len);
+            let mut retry = false;
+            let mut end = slots;
+            while end > 0 {
+                let start = end.saturating_sub(SNAPSHOT_BATCH_SLOTS);
+                let guard = seg.read();
+                if guard.table.slot_count() != slots {
+                    retry = true;
+                    break;
+                }
+                for slot in start..end {
+                    let Some(entry) = guard.table.entry_at(slot) else {
+                        continue;
+                    };
+                    if entry.is_expired(now) {
+                        continue;
+                    }
+                    let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
+                    records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+                }
+                end = start;
+            }
+            if !retry {
+                return (next_seq, records);
+            }
+        }
+
+        // The table kept growing; take one lock and finish with a stable snapshot.
+        let guard = seg.read();
+        let next_seq = guard.next_seq;
+        let mut records = Vec::with_capacity(guard.table.len());
+        for entry in guard.table.iter() {
+            if entry.is_expired(now) {
+                continue;
+            }
+            let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
+            records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+        }
+        (next_seq, records)
+    }
+
+    /// Replay one absolute write, ignoring `maxmemory` (Redis also loads over the limit).
+    fn replay_set(&self, key: &[u8], value: &[u8], expire_unix_ms: u64) {
+        let now = self.now_ms();
+        if expire_unix_ms != 0 && expire_unix_ms <= wall_now_ms() as u64 {
+            return; // already expired: absent after replay
+        }
+        let expire = if expire_unix_ms == 0 {
+            0
+        } else {
+            self.expire_at_unix_ms(expire_unix_ms as i64)
+        };
+        let hash = self.hash(key);
+        let mut entry = Entry::new(hash, key, value, expire);
+        entry.set_lru((now / 1000) as u8);
+        let mut seg = self.seg(hash).write();
+        let old_limit = seg.table.memory_limit();
+        seg.table.set_limit(0);
+        let _ = seg.insert_entry(entry, key, expire, EvictionPolicy::NoEviction, now / 1000);
+        seg.table.set_limit(old_limit);
+    }
+
+    /// Apply one journal effect during startup replay.
+    pub(crate) fn replay_record(&self, record: &Record) {
+        self.tick();
+        match record {
+            Record::Set {
+                key,
+                value,
+                expire_unix_ms,
+            } => self.replay_set(key, value, *expire_unix_ms),
+            Record::Rename {
+                src,
+                dst,
+                value,
+                expire_unix_ms,
+            } => {
+                let src_hash = self.hash(src);
+                self.seg(src_hash).write().take_entry(src_hash, src);
+                self.replay_set(dst, value, *expire_unix_ms);
+            }
+            Record::Del { key } => {
+                let hash = self.hash(key);
+                let mut seg = self.seg(hash).write();
+                seg.take_entry(hash, key);
+            }
+            Record::Expire {
+                key,
+                expire_unix_ms,
+            } => {
+                if *expire_unix_ms != 0 && *expire_unix_ms <= wall_now_ms() as u64 {
+                    let hash = self.hash(key);
+                    self.seg(hash).write().take_entry(hash, key);
+                    return;
+                }
+                let expire = if *expire_unix_ms == 0 {
+                    0
+                } else {
+                    self.expire_at_unix_ms(*expire_unix_ms as i64)
+                };
+                let hash = self.hash(key);
+                self.seg(hash).write().set_expire(hash, key, expire);
+            }
+            Record::Flush => {
+                for seg in &*self.segs {
+                    seg.write().clear();
+                }
+            }
+        }
+    }
+
+    /// Insert a record received from a master during a full synchronisation.
+    ///
+    /// Unlike [`Db::replay_record`], this path runs while the server is live, so it goes
+    /// through the normal write path and is journaled if journaling is enabled.
+    pub fn load_runtime_set(&self, key: &[u8], value: &[u8], expire_unix_ms: u64) {
+        if expire_unix_ms != 0 && expire_unix_ms <= wall_now_ms() as u64 {
+            self.remove(key);
+            return;
+        }
+        let expire = if expire_unix_ms == 0 {
+            0
+        } else {
+            self.expire_at_unix_ms(expire_unix_ms as i64)
+        };
+        let _ = self.set(key, value, expire);
     }
 
     /// Hash of a key. Routing and storage share this one value to stay consistent.
@@ -558,8 +847,30 @@ impl Db {
 
     /// Clear everything (FLUSHDB/FLUSHALL).
     pub fn flush(&self) {
-        for seg in &*self.segs {
-            seg.write().clear();
+        let handle = self.segs.first().and_then(|seg| seg.read().log.clone());
+        let Some(handle) = handle else {
+            for seg in &*self.segs {
+                seg.write().clear();
+            }
+            return;
+        };
+
+        // Take every lock: the flush marker must be ordered after every earlier effect and
+        // before every later one.
+        let mut guards: Vec<_> = self.segs.iter().map(|seg| seg.write()).collect();
+        let (ack, rx) = if handle.durable {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let sent = handle.tx.send(LogMsg::Flush { ack }).is_ok();
+        for guard in guards.iter_mut() {
+            guard.clear();
+        }
+        drop(guards);
+        if sent {
+            wait_ack(rx);
         }
     }
 
@@ -669,12 +980,18 @@ impl Db {
         let Some(removed) = seg.take_entry(hash, key) else {
             return false;
         };
+        let ack = if expired {
+            None
+        } else {
+            seg.log(Record::Del { key: key.to_vec() })
+        };
+        drop(removed);
+        drop(seg);
+        wait_ack(ack);
         if expired {
             self.expired_keys.fetch_add(1, Ordering::Relaxed);
-            drop(removed);
             false
         } else {
-            drop(removed);
             true
         }
     }
@@ -689,6 +1006,13 @@ impl Db {
             e.is_expired(now)
         };
         let entry = seg.take_entry(hash, key);
+        let ack = if expired || entry.is_none() {
+            None
+        } else {
+            seg.log(Record::Del { key: key.to_vec() })
+        };
+        drop(seg);
+        wait_ack(ack);
         if expired {
             self.expired_keys.fetch_add(1, Ordering::Relaxed);
             drop(entry);
@@ -711,8 +1035,16 @@ impl Db {
         let policy = self.policy();
         let mut entry = Entry::new(hash, key, value, expire_ms);
         entry.set_lru(now_secs as u8);
+        let expire_unix = expire_to_unix(now, expire_ms);
         let mut seg = self.seg(hash).write();
         let (old, evicted) = seg.insert_entry(entry, key, expire_ms, policy, now_secs)?;
+        let ack = seg.log(Record::Set {
+            key: key.to_vec(),
+            value: value.to_vec(),
+            expire_unix_ms: expire_unix,
+        });
+        drop(seg);
+        wait_ack(ack);
         if evicted > 0 {
             self.evicted_keys
                 .fetch_add(evicted as u64, Ordering::Relaxed);
@@ -757,7 +1089,16 @@ impl Db {
             self.expired_keys.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        seg.set_expire(hash, key, expire_ms)
+        let changed = seg.set_expire(hash, key, expire_ms);
+        let ack = changed.then(|| {
+            seg.log(Record::Expire {
+                key: key.to_vec(),
+                expire_unix_ms: expire_to_unix(now, expire_ms),
+            })
+        });
+        drop(seg);
+        wait_ack(ack.flatten());
+        changed
     }
 
     /// Relative expiry: current time + `delta_ms`.
@@ -809,11 +1150,14 @@ impl Db {
             None => (false, 0, 0),
         };
 
-        let entry = if live {
+        let (entry, value_log) = if live {
             let old_val = seg.table.get(hash, key).expect("checked above").value();
+            let mut value = Vec::with_capacity(old_val.len() + suffix.len());
+            value.extend_from_slice(old_val);
+            value.extend_from_slice(suffix);
             let mut entry = Entry::new_concat(hash, key, old_val, suffix, expire);
             entry.set_lru(now_secs as u8);
-            entry
+            (entry, value)
         } else {
             if seg.table.get(hash, key).is_some() {
                 seg.take_entry(hash, key);
@@ -821,10 +1165,17 @@ impl Db {
             }
             let mut entry = Entry::new(hash, key, suffix, 0);
             entry.set_lru(now_secs as u8);
-            entry
+            (entry, suffix.to_vec())
         };
 
         let (_, evicted) = seg.insert_entry(entry, key, expire, policy, now_secs)?;
+        let ack = seg.log(Record::Set {
+            key: key.to_vec(),
+            value: value_log,
+            expire_unix_ms: expire_to_unix(now, expire),
+        });
+        drop(seg);
+        wait_ack(ack);
         if evicted > 0 {
             self.evicted_keys
                 .fetch_add(evicted as u64, Ordering::Relaxed);
@@ -861,6 +1212,13 @@ impl Db {
         let (_, evicted) = seg
             .insert_entry(entry, key, expire, policy, now_secs)
             .map_err(|_| IncrError::Oom)?;
+        let ack = seg.log(Record::Set {
+            key: key.to_vec(),
+            value: s.to_vec(),
+            expire_unix_ms: expire_to_unix(now, expire),
+        });
+        drop(seg);
+        wait_ack(ack);
         if evicted > 0 {
             self.evicted_keys
                 .fetch_add(evicted as u64, Ordering::Relaxed);
@@ -906,7 +1264,16 @@ impl Db {
         if expire == 0 {
             return false;
         }
-        seg.set_expire(hash, key, 0)
+        let changed = seg.set_expire(hash, key, 0);
+        let ack = changed.then(|| {
+            seg.log(Record::Expire {
+                key: key.to_vec(),
+                expire_unix_ms: 0,
+            })
+        });
+        drop(seg);
+        wait_ack(ack.flatten());
+        changed
     }
 
     /// Common entry point for the EXPIRE family. `when_ms` is an absolute monotonic
@@ -932,9 +1299,21 @@ impl Db {
         }
         if when_ms <= now {
             seg.take_entry(hash, key);
+            let ack = seg.log(Record::Del { key: key.to_vec() });
+            drop(seg);
+            wait_ack(ack);
             return true;
         }
-        seg.set_expire(hash, key, when_ms)
+        let changed = seg.set_expire(hash, key, when_ms);
+        let ack = changed.then(|| {
+            seg.log(Record::Expire {
+                key: key.to_vec(),
+                expire_unix_ms: expire_to_unix(now, when_ms),
+            })
+        });
+        drop(seg);
+        wait_ack(ack.flatten());
+        changed
     }
 
     /// RENAME / RENAMENX.
@@ -976,9 +1355,19 @@ impl Db {
         let dst_hash = self.hash(dst);
         let mut entry = Entry::new(dst_hash, dst, &value, expire);
         entry.set_lru(now_secs as u8);
-        let insert = {
+        let expire_unix = expire_to_unix(now, expire);
+        let (insert, dst_ack) = {
             let mut seg = self.seg(dst_hash).write();
-            seg.insert_entry(entry, dst, expire, policy, now_secs)
+            let insert = seg.insert_entry(entry, dst, expire, policy, now_secs);
+            let ack = insert.is_ok().then(|| {
+                seg.log(Record::Rename {
+                    src: src.to_vec(),
+                    dst: dst.to_vec(),
+                    value: value.clone(),
+                    expire_unix_ms: expire_unix,
+                })
+            });
+            (insert, ack)
         };
         let (_, evicted) = match insert {
             Ok(done) => done,
@@ -989,8 +1378,12 @@ impl Db {
                 .fetch_add(evicted as u64, Ordering::Relaxed);
         }
 
-        let mut src_seg = self.seg(src_hash).write();
-        src_seg.take_entry(src_hash, src);
+        {
+            let mut src_seg = self.seg(src_hash).write();
+            let removed = src_seg.take_entry(src_hash, src);
+            drop(removed);
+        }
+        wait_ack(dst_ack.flatten());
         RenameOutcome::Renamed
     }
 
@@ -1478,6 +1871,8 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
                 cmd_scan(db, cmd, w);
             } else if eq(name, b"info") {
                 cmd_info(db, cmd, w);
+            } else if eq(name, b"save") {
+                cmd_save(db, cmd, w);
             } else {
                 unknown_command(cmd, w);
             }
@@ -1495,6 +1890,8 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
                 cmd_debug(db, cmd, w);
             } else if eq(name, b"reset") {
                 cmd_reset(cmd, w, ctx);
+            } else if eq(name, b"psync") {
+                cmd_psync(db, cmd, w, ctx);
             } else {
                 unknown_command(cmd, w);
             }
@@ -1530,6 +1927,8 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
                 cmd_expire(db, cmd, w, ExpireUnit::Seconds);
             } else if eq(name, b"rename") {
                 cmd_rename(db, cmd, w, false);
+            } else if eq(name, b"bgsave") {
+                cmd_bgsave(db, cmd, w);
             } else {
                 unknown_command(cmd, w);
             }
@@ -1545,6 +1944,8 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
                 cmd_expire(db, cmd, w, ExpireUnit::Millis);
             } else if eq(name, b"slowlog") {
                 cmd_slowlog(db, cmd, w);
+            } else if eq(name, b"slaveof") {
+                cmd_replicaof(db, cmd, w);
             } else {
                 unknown_command(cmd, w);
             }
@@ -1556,6 +1957,10 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
                 cmd_expire(db, cmd, w, ExpireUnit::AtSeconds);
             } else if eq(name, b"renamenx") {
                 cmd_rename(db, cmd, w, true);
+            } else if eq(name, b"lastsave") {
+                cmd_lastsave(db, cmd, w);
+            } else if eq(name, b"replconf") {
+                cmd_replconf(cmd, w);
             } else {
                 unknown_command(cmd, w);
             }
@@ -1565,6 +1970,8 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
                 cmd_expire(db, cmd, w, ExpireUnit::AtMillis);
             } else if eq(name, b"randomkey") {
                 cmd_randomkey(db, cmd, w);
+            } else if eq(name, b"replicaof") {
+                cmd_replicaof(db, cmd, w);
             } else {
                 unknown_command(cmd, w);
             }
@@ -2311,8 +2718,19 @@ fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
                     return invalid_config(w, "slowlog-max-len", value.to_string().as_bytes());
                 }
                 db.set_slowlog_max_len(value as usize);
+            } else if eq(name, b"appendonly")
+                || eq(name, b"appendfsync")
+                || eq(name, b"appendfilename")
+                || eq(name, b"dir")
+                || eq(name, b"dbfilename")
+                || eq(name, b"save")
+            {
+                // These are read-only at runtime: the journal is opened once at startup,
+                // and changing the file names or directory underneath it would split the
+                // data set.
+                return w.error(b"ERR this parameter is fixed at startup");
             } else if CONFIG_NAMES.iter().any(|n| eq(name, n.as_bytes())) {
-                // The remaining parameters accept writes but do not change behavior (persistence and others are not implemented yet).
+                // The remaining parameters accept writes but do not change behavior.
             } else {
                 let mut msg = Vec::with_capacity(80);
                 msg.extend_from_slice(
@@ -2355,9 +2773,21 @@ fn config_value(db: &Db, name: &str) -> Option<String> {
         "maxmemory-policy" => db.policy().to_string(),
         "maxmemory-samples" => "8".to_owned(),
         "save" => String::new(),
-        "appendonly" => "no".to_owned(),
-        "appendfsync" => "everysec".to_owned(),
-        "appendfilename" => "appendonly.aof".to_owned(),
+        "appendonly" => match db.persistence() {
+            Some(p) if p.aof_enabled() => "yes".to_owned(),
+            _ => "no".to_owned(),
+        },
+        "appendfsync" => db.persistence().map_or_else(
+            || "everysec".to_owned(),
+            |p| {
+                crate::persist::FsyncPolicy::from_u8(p.status.aof_policy.load(Ordering::Relaxed))
+                    .to_string()
+            },
+        ),
+        "appendfilename" => db.persistence().map_or_else(
+            || "appendonly.aof".to_owned(),
+            |p| p.cfg.appendfilename.clone(),
+        ),
         "bind" => "0.0.0.0".to_owned(),
         "port" => db.port().to_string(),
         "databases" => "1".to_owned(),
@@ -2367,8 +2797,12 @@ fn config_value(db: &Db, name: &str) -> Option<String> {
         "protected-mode" => "no".to_owned(),
         "daemonize" => "no".to_owned(),
         "logfile" => String::new(),
-        "dir" => ".".to_owned(),
-        "dbfilename" => "dump.rdb".to_owned(),
+        "dir" => db
+            .persistence()
+            .map_or_else(|| ".".to_owned(), |p| p.cfg.dir.display().to_string()),
+        "dbfilename" => db
+            .persistence()
+            .map_or_else(|| "dump.rdb".to_owned(), |p| p.cfg.dbfilename.clone()),
         "requirepass" => String::new(),
         "proto-max-bulk-len" => "536870912".to_owned(),
         "io-threads" => db.threads().to_string(),
@@ -2620,6 +3054,140 @@ fn cmd_scan(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     }
 }
 
+fn cmd_save(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() != 1 {
+        return arity(w, "save");
+    }
+    let Some(persistence) = db.persistence() else {
+        return w.error(b"ERR persistence is not configured");
+    };
+    let started = std::time::Instant::now();
+    match crate::persist::write_snapshot(db, &persistence.cfg) {
+        Ok(_) => {
+            record_save(
+                &persistence.status,
+                started.elapsed().as_millis() as u64,
+                true,
+            );
+            w.ok();
+        }
+        Err(err) => {
+            record_save(
+                &persistence.status,
+                started.elapsed().as_millis() as u64,
+                false,
+            );
+            w.error(format!("ERR {err}").as_bytes());
+        }
+    }
+}
+
+fn cmd_bgsave(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() != 1 {
+        return arity(w, "bgsave");
+    }
+    let Some(persistence) = db.persistence() else {
+        return w.error(b"ERR persistence is not configured");
+    };
+    if persistence
+        .status
+        .bgsave_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return w.error(b"ERR Background save already in progress");
+    }
+    let Some(db) = persistence.db() else {
+        persistence
+            .status
+            .bgsave_in_progress
+            .store(false, Ordering::Release);
+        return w.error(b"ERR persistence is not ready");
+    };
+    let cfg = persistence.cfg.clone();
+    let status = Arc::clone(&persistence.status);
+    std::thread::Builder::new()
+        .name("chilux-bgsave".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let ok = crate::persist::write_snapshot(&db, &cfg).is_ok();
+            record_save(&status, started.elapsed().as_millis() as u64, ok);
+            status.bgsave_in_progress.store(false, Ordering::Release);
+        })
+        .ok();
+    w.simple(b"Background saving started");
+}
+
+fn record_save(status: &crate::persist::PersistStatus, duration_ms: u64, ok: bool) {
+    status.last_save_ok.store(ok, Ordering::Relaxed);
+    status.last_save_ms.store(duration_ms, Ordering::Relaxed);
+    if ok {
+        status.saves.fetch_add(1, Ordering::Relaxed);
+        status.last_save_unix.store(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn cmd_lastsave(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() != 1 {
+        return arity(w, "lastsave");
+    }
+    let last = db
+        .persistence()
+        .map_or(0, |p| p.status.last_save_unix.load(Ordering::Relaxed));
+    w.integer(last as i64);
+}
+
+fn cmd_replicaof(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() != 3 {
+        return arity(w, "replicaof");
+    }
+    let Some(replication) = db.replication().cloned() else {
+        return w.error(b"ERR replication is not configured");
+    };
+    let host = cmd.get(1).expect("arity checked");
+    let port = cmd.get(2).expect("arity checked");
+    if eq(host, b"no") && eq(port, b"one") {
+        replication.replicaof_no_one();
+        return w.ok();
+    }
+    let Some(port) = parse_int(port).and_then(|p| u16::try_from(p).ok()) else {
+        return w.error(b"ERR Invalid master port");
+    };
+    let host = String::from_utf8_lossy(host).into_owned();
+    match replication.replicaof(&host, port) {
+        Ok(()) => w.ok(),
+        Err(err) => w.error(format!("ERR {err}").as_bytes()),
+    }
+}
+
+fn cmd_psync(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx) {
+    if cmd.len() != 3 {
+        return arity(w, "psync");
+    }
+    if db.replication().is_none() {
+        return w.error(b"ERR replication is not configured");
+    }
+    let replid = String::from_utf8_lossy(cmd.get(1).expect("arity checked")).into_owned();
+    let Some(offset) = parse_int(cmd.get(2).expect("arity checked")) else {
+        return w.error(b"ERR value is not an integer or out of range");
+    };
+    ctx.psync = Some(PsyncRequest { replid, offset });
+}
+
+fn cmd_replconf(cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() < 3 {
+        return arity(w, "replconf");
+    }
+    // Replicas send `REPLCONF listening-port` / `capa` before PSYNC, and `ACK` for the
+    // offsets this implementation does not require. Accept all of them.
+    w.ok();
+}
+
 fn cmd_info(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     let requested: Vec<&[u8]> = (1..cmd.len())
         .map(|i| cmd.get(i).expect("index in range"))
@@ -2737,12 +3305,39 @@ fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
         crate::metrics::allocator_name(),
     );
 
-    let persistence = "loading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:0\r\n\
+    let persistence = if let Some(p) = db.persistence() {
+        let status = &p.status;
+        let ok = |v: bool| if v { "ok" } else { "err" };
+        format!(
+            "loading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:0\r\n\
+             rdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\n\
+             rdb_last_bgsave_status:{}\r\nrdb_last_bgsave_time_sec:{}\r\n\
+             rdb_current_bgsave_time_sec:-1\r\nrdb_saves:{}\r\n\
+             aof_enabled:{}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n\
+             aof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n\
+             aof_last_bgrewrite_status:ok\r\naof_last_write_status:{}\r\n\
+             aof_rewrites:0\r\naof_fsync_policy:{}\r\naof_current_size:{}\r\n\
+             aof_total_fsyncs:{}\r\n",
+            u8::from(status.bgsave_in_progress.load(Ordering::Relaxed)),
+            status.last_save_unix.load(Ordering::Relaxed),
+            ok(status.last_save_ok.load(Ordering::Relaxed)),
+            status.last_save_ms.load(Ordering::Relaxed) / 1000,
+            status.saves.load(Ordering::Relaxed),
+            u8::from(status.aof_enabled.load(Ordering::Relaxed)),
+            ok(status.aof_ok.load(Ordering::Relaxed)),
+            crate::persist::FsyncPolicy::from_u8(status.aof_policy.load(Ordering::Relaxed)),
+            status.aof_bytes.load(Ordering::Relaxed),
+            status.aof_fsyncs.load(Ordering::Relaxed),
+        )
+    } else {
+        "loading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:0\r\n\
          rdb_bgsave_in_progress:0\r\nrdb_last_save_time:0\r\nrdb_last_bgsave_status:ok\r\n\
          rdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\n\
          aof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n\
          aof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n\
-         aof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\naof_rewrites:0\r\n";
+         aof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\naof_rewrites:0\r\n"
+            .to_owned()
+    };
 
     let stats_body = format!(
         "total_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
@@ -2767,12 +3362,46 @@ fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
         stats.writes_processed,
     );
 
-    let replication = "role:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\n\
+    let replication = if let Some(repl) = db.replication() {
+        if let Some((host, port)) = repl.master() {
+            format!(
+                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
+                 master_link_status:{}\r\nmaster_last_io_seconds_ago:-1\r\n\
+                 master_sync_in_progress:0\r\nslave_read_only:0\r\n\
+                 slave_repl_offset:{}\r\nconnected_slaves:0\r\n\
+                 master_replid:{}\r\nmaster_repl_offset:{}\r\n\
+                 repl_backlog_active:1\r\nrepl_backlog_size:1048576\r\n\
+                 repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n",
+                if repl.link_up() { "up" } else { "down" },
+                repl.slave_offset(),
+                repl.replid(),
+                repl.offset(),
+                repl.backlog_start(),
+                repl.backlog_len(),
+            )
+        } else {
+            format!(
+                "role:master\r\nconnected_slaves:{}\r\nmaster_failover_state:no-failover\r\n\
+                 master_replid:{}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n\
+                 master_repl_offset:{}\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:1\r\n\
+                 repl_backlog_size:1048576\r\nrepl_backlog_first_byte_offset:{}\r\n\
+                 repl_backlog_histlen:{}\r\n",
+                repl.connected_replicas(),
+                repl.replid(),
+                repl.offset(),
+                repl.backlog_start(),
+                repl.backlog_len(),
+            )
+        }
+    } else {
+        "role:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\n\
          master_replid:0000000000000000000000000000000000000000\r\n\
          master_replid2:0000000000000000000000000000000000000000\r\n\
          master_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\n\
          repl_backlog_size:1048576\r\nrepl_backlog_first_byte_offset:0\r\n\
-         repl_backlog_histlen:0\r\n";
+         repl_backlog_histlen:0\r\n"
+            .to_owned()
+    };
 
     let cpu = format!(
         "used_cpu_sys:{sys_cpu:.6}\r\nused_cpu_user:{user_cpu:.6}\r\n\

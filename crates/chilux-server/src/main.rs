@@ -13,7 +13,7 @@ use chilux_net::Backend;
 use chilux_server::config::Config;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use chilux_server::uring_server;
-use chilux_server::{config, dispatch, evloop, metrics, server, shared};
+use chilux_server::{config, dispatch, evloop, metrics, persist, server, shared};
 
 #[cfg(all(feature = "mimalloc-alloc", feature = "jemalloc-alloc"))]
 compile_error!("choose at most one global allocator: mimalloc-alloc / jemalloc-alloc");
@@ -63,11 +63,31 @@ fn main() -> ExitCode {
     }
 
     // `--threads 1` is the single-event-loop mode without cross-core messages; anything else
-    // uses the shared data plane.
-    if cfg.resolved_threads() <= 1 {
-        run_single(&cfg, backend)
+    // uses the shared data plane. The database is opened (and recovered) before a socket is
+    // bound, so a corrupt snapshot/journal is reported without accepting clients.
+    let nthreads = cfg.resolved_threads().max(1);
+    let db = match persist::open_database(&cfg, nthreads) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("chilux: cannot open the database: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some((host, port)) = &cfg.replicaof {
+        match db.replication().map(|repl| repl.replicaof(host, *port)) {
+            Some(Ok(())) => eprintln!("chilux: following {host}:{port}"),
+            Some(Err(err)) => {
+                eprintln!("chilux: cannot follow {host}:{port}: {err}");
+                return ExitCode::FAILURE;
+            }
+            None => {}
+        }
+    }
+
+    if nthreads <= 1 {
+        run_single(&cfg, backend, db)
     } else {
-        match shared::run(&cfg, backend) {
+        match shared::run(&cfg, backend, db) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("chilux: {err}");
@@ -86,11 +106,15 @@ enum Single {
 }
 
 impl Single {
-    fn bind(cfg: &Config, backend: Backend) -> std::io::Result<Self> {
+    fn bind(
+        cfg: &Config,
+        backend: Backend,
+        db: std::sync::Arc<dispatch::Db>,
+    ) -> std::io::Result<Self> {
         match backend {
-            Backend::Mio => Ok(Self::Mio(Box::new(server::Server::bind(cfg)?))),
+            Backend::Mio => Ok(Self::Mio(Box::new(server::Server::bind(cfg, db)?))),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
-            Backend::IoUring => Ok(Self::Uring(Box::new(uring_server::Server::bind(cfg)?))),
+            Backend::IoUring => Ok(Self::Uring(Box::new(uring_server::Server::bind(cfg, db)?))),
             #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
             Backend::IoUring => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -132,8 +156,8 @@ impl Single {
     }
 }
 
-fn run_single(cfg: &Config, backend: Backend) -> ExitCode {
-    let mut server = match Single::bind(cfg, backend) {
+fn run_single(cfg: &Config, backend: Backend, db: std::sync::Arc<dispatch::Db>) -> ExitCode {
+    let mut server = match Single::bind(cfg, backend, db) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("chilux: cannot listen on {}:{}: {err}", cfg.bind, cfg.port);

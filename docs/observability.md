@@ -13,9 +13,9 @@ passing section names (or `all`, `default`, `everything`) selects sections.
 | `Server` | `redis_version:7.2.0` (compatibility identifier), `chilux_version`, `redis_mode`, `os`, `arch_bits`, `multiplexing_api` (event-loop backend), `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`, `io_threads_active` |
 | `Clients` | `connected_clients`, `blocked_clients` |
 | `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_dataset`, `allocator_*`, `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator` |
-| `Persistence` | Static values reporting that persistence is disabled |
+| `Persistence` | `aof_enabled`, `aof_fsync_policy`, `aof_current_size`, `aof_total_fsyncs`, `aof_last_write_status`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_saves`, `rdb_bgsave_in_progress` |
 | `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `total_net_input_bytes`, `total_net_output_bytes`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_reads_processed`, `total_writes_processed` |
-| `Replication` | Static master role values |
+| `Replication` | `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, `repl_backlog_*` on a master; `master_host`, `master_port`, `master_link_status`, `slave_repl_offset` on a replica |
 | `CPU` | `used_cpu_sys`, `used_cpu_user` in seconds |
 | `Cluster` | `cluster_enabled:0` |
 | `Keyspace` | `db0:keys=<n>,expires=<n>,avg_ttl=0` (omitted when the database is empty) |

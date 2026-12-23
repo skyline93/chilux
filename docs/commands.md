@@ -53,26 +53,48 @@ continue to work.
 | `KEYS pattern` | Return all matching keys. Intended for debugging on small databases. |
 | `FLUSHDB` / `FLUSHALL` | Remove all keys. |
 
+## Persistence and replication
+
+| Command | Description |
+|---|---|
+| `SAVE` | Write a snapshot synchronously and reply `OK`. |
+| `BGSAVE` | Start a snapshot in a background thread and reply `Background saving started`. One save runs at a time. |
+| `LASTSAVE` | Unix time of the last successful snapshot (`0` before the first one). |
+| `REPLICAOF host port` | Follow `host:port`: perform a full synchronisation, then apply the command stream. |
+| `REPLICAOF NO ONE` | Stop following a master and become a master. This is the manual promotion path. |
+| `PSYNC <replid> <offset>` | Replication handshake used by the built-in replica. Replies `+FULLRESYNC` plus a chunked snapshot, or `+CONTINUE` plus the retained backlog. |
+| `REPLCONF <option> <value> ...` | Accepted for client compatibility; the offset acknowledgement it triggers is not required by this implementation. |
+
+A snapshot is written shard by shard under a read lock, then atomically renamed into place;
+there is no `fork`. The append-only journal stores absolute effects (`SET` with an absolute
+expiry, `DEL`, `PEXPIREAT`, `PERSIST`, `RENAME`, `FLUSHALL`) framed with a length and CRC32C.
+Replay stops at the first incomplete or corrupt frame and truncates the file at the last
+complete one, so a `kill -9` at any point is recoverable.
+
+`PSYNC` is a subset of the Redis handshake: the built-in replica uses it for full and
+partial resynchronisation, but the snapshot framing is chilux-specific and the
+`REPLCONF ACK` offsets are not used. Replicas accept client writes in this version; treat a
+replica as read-only operationally until it is promoted.
+
 ## Server
 
 | Command | Description |
 |---|---|
 | `INFO [section ...]` | Return server information. Supported sections: `Server`, `Clients`, `Memory`, `Persistence`, `Stats`, `Replication`, `CPU`, `Cluster`, `Keyspace`; `all`, `default` and `everything` select all sections. |
-| `CONFIG GET pattern` / `CONFIG SET parameter value` | Inspect parameters; `maxmemory`, `maxmemory-policy`, `slowlog-log-slower-than` and `slowlog-max-len` take effect at runtime. |
+| `CONFIG GET pattern` / `CONFIG SET parameter value` | Inspect parameters; `maxmemory`, `maxmemory-policy`, `slowlog-log-slower-than` and `slowlog-max-len` take effect at runtime. Persistence parameters (`appendonly`, `appendfsync`, `appendfilename`, `dir`, `dbfilename`) and `save` are reported but fixed at startup. |
 | `SLOWLOG GET [count]` / `LEN` / `RESET` | Inspect and reset the slow log. |
 | `TIME` | Return Unix seconds and microseconds. |
 | `DEBUG SLEEP seconds`, `DEBUG JMAP`, `DEBUG SET-ACTIVE-EXPIRE 0\|1`, `DEBUG OBJECT key` | Diagnostic helpers used by Redis compatibility test suites. |
 
 ## Not implemented
 
-The following Redis command families are intentionally out of scope for v0.1:
+The following Redis command families are intentionally out of scope:
 
 - Transactions: `MULTI`, `EXEC`, `WATCH`, `DISCARD`
 - Scripting: `EVAL`, `EVALSHA`, `FCALL`
 - Pub/Sub: `SUBSCRIBE`, `PSUBSCRIBE`, `PUBLISH`
 - Streams, Lists, Sets, Sorted Sets, Hashes
 - Cluster commands and ACL management
-- Persistence and replication: `SAVE`, `BGSAVE`, `REPLICAOF`, `PSYNC`
 
 ## Error strings
 
@@ -84,3 +106,6 @@ The following Redis command families are intentionally out of scope for v0.1:
 | Non-integer counter | `ERR value is not an integer or out of range` |
 | Syntax error | `ERR syntax error` |
 | Memory limit with `noeviction` | `OOM command not allowed when used memory > 'maxmemory'.` |
+| Persistence was not configured | `ERR persistence is not configured` |
+| Replication was not configured | `ERR replication is not configured` |
+| `REPLICAOF` with an invalid port | `ERR Invalid master port` |

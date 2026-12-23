@@ -14,7 +14,7 @@ docker build -t chilux .
 Start the server:
 
 ```bash
-docker run --rm -p 6379:6379 chilux
+docker run --rm -p 6379:6379 -v chilux-data:/data chilux --dir /data --appendonly yes
 ```
 
 Pass server flags after the image name; they replace the default command:
@@ -102,3 +102,47 @@ On other hosts, use the Dockerfile above. The workspace pins the Rust toolchain 
   file sets `65536`).
 - **Threads**: `--threads 0` selects the available parallelism; `--threads 1` runs a
   single lock-free event loop.
+
+
+## Persistence and replication
+
+Persist data by giving the container or host a writable directory and enabling the journal:
+
+```bash
+chilux --dir /var/lib/chilux --appendonly yes --appendfsync everysec
+```
+
+`--appendfsync everysec` loses at most about one second of acknowledged writes on a crash.
+Use `always` when every acknowledged write must be durable, at the cost of one fsync per
+write batch. `SAVE`/`BGSAVE` additionally write `dump.chlx`, which is useful for backups:
+
+```bash
+redis-cli BGSAVE
+redis-cli LASTSAVE
+```
+
+Both the snapshot and the journal are validated with CRC32C. An incomplete tail left by a
+crash is truncated during startup instead of preventing the server from starting.
+
+Follow a master with:
+
+```bash
+redis-cli REPLICAOF 10.0.0.10 6379
+redis-cli INFO replication      # master_link_status:up
+```
+
+A replica receives a full snapshot, then the incremental command stream. The master keeps a
+1 MiB backlog, so a short network interruption resumes with a partial resynchronisation
+instead of another full snapshot. Manual promotion:
+
+```bash
+redis-cli -h 10.0.0.11 REPLICAOF NO ONE
+```
+
+Point former clients at the promoted node. This version has no automatic failover and
+replicas accept writes; keep replicas read-only by convention until promotion.
+
+The journal grows with the write volume and is not rewritten automatically. To compact it:
+take a snapshot with `BGSAVE` and wait for `rdb_bgsave_in_progress:0`, stop the server,
+remove `appendonly.aof`, and start it again with `--appendonly yes`. The snapshot is then
+loaded and written out as a fresh journal.
