@@ -62,7 +62,7 @@ fn client_and_config() {
         s(&cmd(&mut db, &mut ctx, "CONFIG SET maxmemory 0")),
         "+OK\r\n"
     );
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "COMMAND COUNT")), ":52\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "COMMAND COUNT")), ":55\r\n");
 }
 
 #[test]
@@ -381,4 +381,58 @@ fn total_error_replies_is_counted() {
     // pipeline's counter; record one explicitly to keep the accessor covered.
     db.add_error_replies(1);
     assert_eq!(db.error_replies(), 1);
+}
+
+#[test]
+fn requirepass_rotation_invalidates_old_sessions() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    db.set_requirepass(b"first");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "AUTH first")), "+OK\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET missing")), "$-1\r\n");
+
+    db.set_requirepass(b"second");
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "GET missing")),
+        "-NOAUTH Authentication required.\r\n"
+    );
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "AUTH first")),
+        "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+    );
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "AUTH second")), "+OK\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET missing")), "$-1\r\n");
+}
+
+#[test]
+fn flush_rejects_unknown_arguments() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET k v")), "+OK\r\n");
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "FLUSHDB foo")),
+        "-ERR syntax error\r\n"
+    );
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET k")), "$1\r\nv\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "FLUSHDB ASYNC")), "+OK\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET k")), "$-1\r\n");
+}
+
+#[test]
+fn client_setname_rejects_control_characters() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    assert!(s(&cmd(&mut db, &mut ctx, "CLIENT SETNAME good-name_1")).starts_with("+OK"));
+    // A space can only reach SETNAME as one RESP argument, which the test
+    // helper's space-separated syntax cannot express.
+    let request = b"*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$8\r\nbad name\r\n";
+    assert_eq!(
+        s(&run(&mut db, &mut ctx, request)),
+        "-ERR Client names cannot contain spaces, newlines or special characters.\r\n"
+    );
+}
+
+#[test]
+fn command_info_describes_known_commands() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    let reply = s(&cmd(&mut db, &mut ctx, "COMMAND INFO get nosuch"));
+    assert!(reply.starts_with("*2\r\n*6\r\n$3\r\nget\r\n"), "{reply:?}");
+    assert!(reply.contains("$-1\r\n"), "unknown command should be nil");
 }

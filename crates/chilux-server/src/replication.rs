@@ -727,7 +727,10 @@ fn connect_and_sync(
                 ));
             };
             for (key, value, expire_unix_ms) in section.records {
-                db.load_runtime_set(&key, &value, expire_unix_ms);
+                db.load_runtime_set(&key, &value, expire_unix_ms)
+                    .map_err(|_| {
+                        io::Error::other("replica cannot store a full-sync record (maxmemory)")
+                    })?;
             }
         }
         *replid = id;

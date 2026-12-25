@@ -34,14 +34,18 @@ one initial slot array and timing wheel (tens of KiB).
 |---|---|---|
 | `--maxclients N` | `10000` | Maximum simultaneous client connections. Connections above the limit are closed immediately and counted in `rejected_connections`. |
 | `--timeout SECONDS` | `0` | Disconnect a client that performs no I/O for this many seconds. `0` disables the timeout. |
-| `--client-output-buffer-limit SIZE` | `64mb` | Hard limit on a client's pending replies. Past the high-water mark (256 KiB) the server stops reading that connection; at the hard limit it flushes and closes it. `0` disables the hard limit. |
+| `--client-output-buffer-limit SIZE` | `64mb` | Hard limit on a client's **pending** replies. Past the high-water mark (256 KiB) the server stops reading that connection; at the hard limit it flushes and closes it. Values below the high-water mark are clamped to it; `0` disables the hard limit. |
 | `--proto-max-bulk-len SIZE` | `512mb` | Largest accepted bulk string (1mb to 512mb). The read buffer is sized to hold one such bulk, so a legal large `SET` is not rejected at the previous 16 MiB ceiling. |
 
 ### Authentication
 
 | Flag | Default | Description |
 |---|---|---|
-| `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` from new connections. Without this flag, `AUTH` returns the Redis "no password is set" error. `CONFIG SET requirepass` changes it at runtime; an empty value disables authentication. |
+| `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` from new connections. Visible in the process list; prefer `--requirepass-file` or `CHILUX_REQUIREPASS`. Without a password, `AUTH` returns the Redis "no password is set" error. `CONFIG SET requirepass` changes it at runtime and invalidates sessions authenticated with the old password; an empty value disables authentication. |
+| `--requirepass-file PATH` | none | Read the password from a file (one trailing newline is ignored). Takes precedence over `CHILUX_REQUIREPASS` and `--requirepass`. |
+
+The password source precedence is `--requirepass-file`, then the
+`CHILUX_REQUIREPASS` environment variable, then `--requirepass`.
 
 ### Persistence and replication
 
@@ -67,6 +71,7 @@ one initial slot array and timing wheel (tens of KiB).
 
 | Flag | Description |
 |---|---|
+| `--healthcheck` | Connect to the local port, send `PING` and exit non-zero unless a RESP reply arrives. Used as the container health check; `CHILUX_HEALTHCHECK_PORT`/`CHILUX_HEALTHCHECK_BIND` override the probe target. |
 | `-h`, `--help` | Print the help text and exit. |
 | `-V`, `--version` | Print the version and exit. |
 
@@ -95,5 +100,7 @@ production.
 | `CHILUX_SPIN_ROUNDS=N` | Number of extra zero-timeout poll rounds after a batch of events before sleeping. Default `0`. |
 | `CHILUX_KQ_STATS=1` | Prints kqueue wake-up counters at shutdown on macOS. |
 | `CHILUX_NO_AFFINITY=1` | Do not pin worker threads on Linux. By default each worker is pinned to one CPU from the set allowed by the kernel (cgroup/`taskset` aware). |
+| `CHILUX_REQUIREPASS=PASSWORD` | Authentication password when `--requirepass`/`--requirepass-file` are not given. |
+| `CHILUX_HEALTHCHECK_PORT=PORT` / `CHILUX_HEALTHCHECK_BIND=ADDR` | Target of the `--healthcheck` probe. |
 
 `CHILUX_DIFF_TRACE=1` enables command tracing for the `chilux-diff` compatibility tool.

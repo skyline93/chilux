@@ -95,6 +95,9 @@ pub struct Server {
     idle_timeout: Option<Duration>,
     /// Number of extra zero-timeout poll rounds after processing a batch of events; 0 means block immediately (the default).
     spin_rounds: u32,
+    /// When `sweep_idle` last ran, so it does not scan every client on every
+    /// wakeup (including zero-timeout spin rounds).
+    last_sweep: Instant,
 }
 
 /// One accepted connection handed over by the acceptor thread.
@@ -144,6 +147,7 @@ impl Server {
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
             spin_rounds: spin_rounds_from_env(),
+            last_sweep: Instant::now(),
         })
     }
 
@@ -172,6 +176,7 @@ impl Server {
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
             spin_rounds: spin_rounds_from_env(),
+            last_sweep: Instant::now(),
         }
     }
 
@@ -253,7 +258,10 @@ impl Server {
                     _ => self.on_event(token, readable, writable),
                 }
             }
-            self.sweep_idle();
+            if self.idle_limit().is_some() && self.last_sweep.elapsed() >= Duration::from_secs(1) {
+                self.sweep_idle();
+                self.last_sweep = Instant::now();
+            }
             // Just finished a batch; the next one is likely already in the kernel queue, so poll with zero timeout for a few more rounds.
             spins_left = self.spin_rounds;
         }
@@ -472,9 +480,19 @@ impl Server {
         client.ctx.rbuf_cap = client.conn.read_capacity();
         client.ctx.wbuf_len = client.conn.output_len();
         client.ctx.wbuf_cap = client.conn.output_capacity();
+        let already_sent = client
+            .conn
+            .output_len()
+            .saturating_sub(client.conn.backlog());
         let (buf, wbuf) = client.conn.split();
-        let (off, ok) =
-            process_buffer(&self.db, &mut client.ctx, buf, wbuf, self.net.write_buf_max);
+        let (off, ok) = process_buffer(
+            &self.db,
+            &mut client.ctx,
+            buf,
+            wbuf,
+            self.net.write_buf_max,
+            already_sent,
+        );
         client.conn.consume(off);
         client.ctx.wbuf_len = client.conn.output_len();
         client.ctx.wbuf_cap = client.conn.output_capacity();
@@ -528,6 +546,9 @@ impl Server {
                     continue;
                 }
                 let moved = sink.drain_into(client.conn.write_buf(), DRAIN_CHUNK);
+                if moved > 0 {
+                    client.ctx.last_active = Instant::now();
+                }
                 (moved, sink.is_closed() && sink.is_empty(), !sink.is_empty())
             };
             if drained.0 > 0 {
@@ -558,6 +579,7 @@ impl Server {
         match client.conn.flush_to(&mut client.stream) {
             Ok(written) => {
                 if written > 0 {
+                    client.ctx.last_active = Instant::now();
                     self.db.add_net_output(written);
                     self.db.add_write_event();
                 }
@@ -612,7 +634,10 @@ impl Server {
         let mut stale = Vec::new();
         for (index, client) in self.clients.iter().enumerate() {
             if let Some(client) = client {
-                if now.duration_since(client.ctx.last_active) >= limit {
+                // Replication links are output-only; their activity is tracked
+                // when output is drained, and an idle master connection must
+                // not be closed by the client idle timeout.
+                if client.replica.is_none() && now.duration_since(client.ctx.last_active) >= limit {
                     stale.push(index as Token);
                 }
             }

@@ -46,6 +46,7 @@ pub fn process_buffer(
     buf: &[u8],
     wbuf: &mut Vec<u8>,
     write_limit: usize,
+    already_sent: usize,
 ) -> (usize, bool) {
     let version = ctx.version;
     let slow_threshold_us = db.slowlog_threshold_us();
@@ -113,7 +114,10 @@ pub fn process_buffer(
             }
             // A reply that already reached the hard output limit: stop parsing
             // and let the backend flush, then close.
-            let over = write_limit != 0 && w.len() >= write_limit;
+            // `w.len()` includes the prefix already handed to the socket;
+            // only the pending bytes count against the output limit.
+            let pending = w.len().saturating_sub(already_sent);
+            let over = write_limit != 0 && pending >= write_limit;
             let errors = w.errors();
             db.add_error_replies(errors as u64);
             if over {

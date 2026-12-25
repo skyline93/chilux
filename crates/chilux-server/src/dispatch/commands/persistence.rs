@@ -54,15 +54,19 @@ pub(crate) fn cmd_bgsave(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     };
     let cfg = persistence.cfg.clone();
     let status = Arc::clone(&persistence.status);
-    std::thread::Builder::new()
+    let flag = Arc::clone(&persistence.status);
+    let spawned = std::thread::Builder::new()
         .name("chilux-bgsave".into())
         .spawn(move || {
             let started = std::time::Instant::now();
             let ok = crate::persist::write_snapshot(&db, &cfg).is_ok();
             record_save(&status, started.elapsed().as_millis() as u64, ok);
             status.bgsave_in_progress.store(false, Ordering::Release);
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        flag.bgsave_in_progress.store(false, Ordering::Release);
+        return w.error(b"ERR cannot start background save");
+    }
     w.simple(b"Background saving started");
 }
 

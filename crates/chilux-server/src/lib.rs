@@ -7,6 +7,7 @@
 pub mod config;
 pub mod dispatch;
 pub mod evloop;
+pub mod health;
 pub mod metrics;
 pub mod persist;
 pub mod pipeline;

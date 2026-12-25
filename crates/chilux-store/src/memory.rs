@@ -89,15 +89,41 @@ impl MemoryBudget {
 
     /// Account a reservation. Returns `false` when over the limit; the caller
     /// decides whether to evict or return OOM.
+    ///
+    /// The check and the commit are one CAS, so a rejected reservation is never
+    /// visible to other segments as transiently used memory.
     pub fn try_reserve(&self, bytes: usize) -> bool {
         let limit = self.limit();
-        let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if limit != 0 && used.saturating_add(self.overhead.load(Ordering::Relaxed)) > limit {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
-            return false;
+        if limit == 0 {
+            self.used.fetch_add(bytes, Ordering::Relaxed);
+            self.note_peak();
+            return true;
         }
-        self.note_peak();
-        true
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(bytes);
+            if next.saturating_add(self.overhead.load(Ordering::Relaxed)) > limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.note_peak();
+                    return true;
+                }
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    /// Whether `bytes` would still fit, without reserving them.
+    pub fn would_fit(&self, bytes: usize) -> bool {
+        let limit = self.limit();
+        limit == 0 || self.total().saturating_add(bytes) <= limit
     }
 
     /// Account replacing an entry of `old` bytes with one of `new` bytes.

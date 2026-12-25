@@ -202,6 +202,58 @@ impl Db {
         }
     }
 
+    /// `GETEX`: return the value and apply an expiry change under one write
+    /// lock, so a concurrent writer cannot be deleted or have its TTL replaced.
+    ///
+    /// `change`: `None` leaves the TTL alone, `Some(None)` removes it, and
+    /// `Some(Some(ms))` sets an absolute expiry. An expiry in the past deletes
+    /// the key after its value has been copied.
+    pub fn getex(&self, key: &[u8], change: Option<Option<u64>>) -> Option<Vec<u8>> {
+        let hash = self.hash(key);
+        let now = self.now_ms();
+        let mut seg = self.seg(hash).write();
+        let value = match seg.table.get(hash, key) {
+            Some(entry) if !entry.is_expired(now) => entry.value().to_vec(),
+            Some(_) => {
+                seg.take_entry(hash, key);
+                self.expired_keys.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            None => return None,
+        };
+
+        let ack = match change {
+            None => None,
+            Some(None) => {
+                if seg.set_expire(hash, key, 0) {
+                    seg.log(Record::Expire {
+                        key: key.to_vec(),
+                        expire_unix_ms: 0,
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(Some(ms)) if ms <= now => {
+                seg.take_entry(hash, key);
+                seg.log(Record::Del { key: key.to_vec() })
+            }
+            Some(Some(ms)) => {
+                if seg.set_expire(hash, key, ms) {
+                    seg.log(Record::Expire {
+                        key: key.to_vec(),
+                        expire_unix_ms: expire_to_unix(now, ms),
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        drop(seg);
+        wait_ack(ack);
+        Some(value)
+    }
+
     /// PERSIST: remove the expiry. Returns whether the key was modified.
     pub fn persist(&self, key: &[u8]) -> bool {
         let hash = self.hash(key);

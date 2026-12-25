@@ -213,32 +213,9 @@ pub(crate) fn cmd_getex(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
         }
     }
 
-    let exists = match db.get(key) {
-        Some(v) => {
-            w.bulk(v.value());
-            true
-        }
-        None => {
-            w.null();
-            false
-        }
-    };
-
-    // A missing key does not change the TTL (same as Redis: reply nil, no side effects).
-    if exists {
-        match change {
-            Some(Some(ms)) if ms <= db.now_ms() => {
-                // The absolute time has passed: GETEX deletes after reading; it must not store now (0 = never expires).
-                db.take(key);
-            }
-            Some(Some(ms)) => {
-                db.set_expire_live(key, ms);
-            }
-            Some(None) => {
-                db.set_expire_live(key, 0);
-            }
-            None => {}
-        }
+    match db.getex(key, change) {
+        Some(value) => w.bulk(&value),
+        None => w.null(),
     }
 }
 
@@ -326,9 +303,18 @@ pub(crate) fn cmd_mset(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     if cmd.len() < 3 || cmd.len() % 2 == 0 {
         return arity(w, "mset");
     }
-    for pair in 1..cmd.len() / 2 + 1 {
-        let key = cmd.get(pair * 2 - 1).expect("arity checked");
-        let value = cmd.get(pair * 2).expect("arity checked");
+    let pairs: Vec<(&[u8], &[u8])> = (1..cmd.len() / 2 + 1)
+        .map(|pair| {
+            (
+                cmd.get(pair * 2 - 1).expect("arity checked"),
+                cmd.get(pair * 2).expect("arity checked"),
+            )
+        })
+        .collect();
+    if !db.mset_precheck(&pairs) {
+        return oom(w);
+    }
+    for (key, value) in pairs {
         if db.set(key, value, 0).is_err() {
             return oom(w);
         }

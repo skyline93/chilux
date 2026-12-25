@@ -29,6 +29,8 @@ pub struct Config {
     pub proto_max_bulk_len: usize,
     /// Password required from new connections; empty disables authentication.
     pub requirepass: String,
+    /// Read the password from this file instead of the command line.
+    pub requirepass_file: Option<String>,
     /// Eviction policy.
     pub maxmemory_policy: EvictionPolicy,
     /// Log commands slower than this many microseconds; a negative value disables the slow log.
@@ -55,6 +57,8 @@ pub struct Config {
     pub show_help: bool,
     /// Print the version and exit.
     pub show_version: bool,
+    /// Probe the local listener and exit (container health check).
+    pub healthcheck: bool,
 }
 
 impl Default for Config {
@@ -70,6 +74,7 @@ impl Default for Config {
             client_output_buffer_limit: 64 * 1024 * 1024,
             proto_max_bulk_len: 512 * 1024 * 1024,
             requirepass: String::new(),
+            requirepass_file: None,
             maxmemory_policy: EvictionPolicy::NoEviction,
             slowlog_threshold_us: 10_000,
             slowlog_max_len: 128,
@@ -83,6 +88,7 @@ impl Default for Config {
             replicaof: None,
             show_help: false,
             show_version: false,
+            healthcheck: false,
         }
     }
 }
@@ -124,6 +130,10 @@ impl Config {
                     cfg.show_version = true;
                     continue;
                 }
+                "--healthcheck" => {
+                    cfg.healthcheck = true;
+                    continue;
+                }
                 _ => {}
             }
 
@@ -152,14 +162,14 @@ impl Config {
                         reason: "expected `mio` or `io_uring`",
                     })?;
                 }
-                "--maxmemory" => cfg.maxmemory = parse_size(&value)?,
+                "--maxmemory" => cfg.maxmemory = parse_size(&flag, &value)?,
                 "--maxclients" => cfg.maxclients = parse_usize(&flag, &value)?,
                 "--timeout" => cfg.timeout_secs = parse_u64(&flag, &value)?,
                 "--client-output-buffer-limit" => {
-                    cfg.client_output_buffer_limit = parse_size(&value)?;
+                    cfg.client_output_buffer_limit = parse_size(&flag, &value)?;
                 }
                 "--proto-max-bulk-len" => {
-                    let size = parse_size(&value)?;
+                    let size = parse_size(&flag, &value)?;
                     if !(1024 * 1024..=512 * 1024 * 1024).contains(&size) {
                         return Err(ConfigError::InvalidValue {
                             flag,
@@ -170,6 +180,7 @@ impl Config {
                     cfg.proto_max_bulk_len = size;
                 }
                 "--requirepass" => cfg.requirepass = value,
+                "--requirepass-file" => cfg.requirepass_file = Some(value),
                 "--maxmemory-policy" => {
                     cfg.maxmemory_policy = EvictionPolicy::from_str(&value).map_err(|_| {
                         ConfigError::InvalidValue {
@@ -222,14 +233,46 @@ impl Config {
     /// legal large `SET` would be rejected below the value reported by
     /// `CONFIG GET proto-max-bulk-len`.
     pub fn net_config(&self) -> chilux_net::NetConfig {
+        let defaults = chilux_net::NetConfig::default();
+        // A hard limit below the high-water mark would close connections
+        // before backpressure can engage; clamp it instead.
+        let write_buf_max = if self.client_output_buffer_limit == 0 {
+            0
+        } else {
+            self.client_output_buffer_limit
+                .max(defaults.write_high_water)
+        };
         chilux_net::NetConfig {
             read_buf_max: self
                 .proto_max_bulk_len
                 .saturating_add(1024 * 1024)
                 .max(32 * 1024),
-            write_buf_max: self.client_output_buffer_limit,
-            ..chilux_net::NetConfig::default()
+            write_buf_max,
+            ..defaults
         }
+    }
+
+    /// Resolve the authentication password.
+    ///
+    /// Precedence: `--requirepass-file`, then `CHILUX_REQUIREPASS`, then
+    /// `--requirepass`. The flag is kept for compatibility, but it is visible in
+    /// the process list; deployments should prefer the file or the environment.
+    pub fn resolved_requirepass(&self) -> Result<Vec<u8>, ConfigError> {
+        if let Some(path) = &self.requirepass_file {
+            let mut data = std::fs::read(path).map_err(|_| ConfigError::InvalidValue {
+                flag: "--requirepass-file".to_owned(),
+                value: path.clone(),
+                reason: "cannot read the password file",
+            })?;
+            while data.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                data.pop();
+            }
+            return Ok(data);
+        }
+        if let Ok(value) = std::env::var("CHILUX_REQUIREPASS") {
+            return Ok(value.into_bytes());
+        }
+        Ok(self.requirepass.clone().into_bytes())
     }
 
     /// Effective data-plane thread count.
@@ -260,6 +303,7 @@ fn is_value_flag(flag: &str) -> bool {
             | "--client-output-buffer-limit"
             | "--proto-max-bulk-len"
             | "--requirepass"
+            | "--requirepass-file"
             | "--maxmemory-policy"
             | "--slowlog-log-slower-than"
             | "--slowlog-max-len"
@@ -275,14 +319,14 @@ fn is_value_flag(flag: &str) -> bool {
 }
 
 /// Parse sizes such as `1024`, `64k`, `1mb` and `2g`.
-pub fn parse_size(s: &str) -> Result<usize, ConfigError> {
+pub fn parse_size(flag: &str, s: &str) -> Result<usize, ConfigError> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (digits, suffix) = s.split_at(split);
 
     if digits.is_empty() {
         return Err(ConfigError::InvalidValue {
-            flag: "--maxmemory".to_owned(),
+            flag: flag.to_owned(),
             value: s.to_owned(),
             reason: "expected a number with optional k/m/g suffix",
         });
@@ -295,7 +339,7 @@ pub fn parse_size(s: &str) -> Result<usize, ConfigError> {
         "g" | "gb" => 1024 * 1024 * 1024,
         _ => {
             return Err(ConfigError::InvalidValue {
-                flag: "--maxmemory".to_owned(),
+                flag: flag.to_owned(),
                 value: s.to_owned(),
                 reason: "unknown size suffix",
             });
@@ -303,13 +347,13 @@ pub fn parse_size(s: &str) -> Result<usize, ConfigError> {
     };
 
     let n: usize = digits.parse().map_err(|_| ConfigError::InvalidValue {
-        flag: "--maxmemory".to_owned(),
+        flag: flag.to_owned(),
         value: s.to_owned(),
         reason: "not a number",
     })?;
 
     n.checked_mul(mult).ok_or(ConfigError::InvalidValue {
-        flag: "--maxmemory".to_owned(),
+        flag: flag.to_owned(),
         value: s.to_owned(),
         reason: "size overflows usize",
     })
@@ -431,6 +475,7 @@ OPTIONS:
                                   Hard limit on pending replies per client; 0 = unlimited
   --proto-max-bulk-len <SIZE>     Largest accepted bulk string (1mb..512mb), default 512mb
   --requirepass <PASSWORD>        Require AUTH from new connections
+  --requirepass-file <PATH>       Read the password from a file (preferred over --requirepass)
   --maxmemory-policy <NAME>       noeviction|allkeys-lru|allkeys-random|volatile-lru|volatile-ttl|volatile-random
   --slowlog-log-slower-than <US>  Log commands slower than this many microseconds; negative disables, default 10000
   --slowlog-max-len <N>           Maximum number of slow-log entries, default 128
@@ -442,6 +487,7 @@ OPTIONS:
   --appendfilename <NAME>         Journal file name, default appendonly.aof
   --appendfsync <POLICY>          always|everysec|no, default everysec
   --replicaof <HOST> <PORT>       Follow a master at startup
+  --healthcheck                   Connect to the local port and send PING; used as a container health check
   -h, --help                      Print this help
   -V, --version                   Print the version
 ",
@@ -574,12 +620,15 @@ mod tests {
 
     #[test]
     fn size_suffixes() {
-        assert_eq!(parse_size("1024").unwrap(), 1024);
-        assert_eq!(parse_size("64k").unwrap(), 64 * 1024);
-        assert_eq!(parse_size("1MB").unwrap(), 1024 * 1024);
-        assert_eq!(parse_size("2g").unwrap(), 2 * 1024 * 1024 * 1024);
-        assert!(parse_size("g").is_err());
-        assert!(parse_size("12x").is_err());
+        assert_eq!(parse_size("--maxmemory", "1024").unwrap(), 1024);
+        assert_eq!(parse_size("--maxmemory", "64k").unwrap(), 64 * 1024);
+        assert_eq!(parse_size("--maxmemory", "1MB").unwrap(), 1024 * 1024);
+        assert_eq!(
+            parse_size("--maxmemory", "2g").unwrap(),
+            2 * 1024 * 1024 * 1024
+        );
+        assert!(parse_size("--maxmemory", "g").is_err());
+        assert!(parse_size("--maxmemory", "12x").is_err());
     }
     #[test]
     fn parses_persistence_and_replication_flags() {

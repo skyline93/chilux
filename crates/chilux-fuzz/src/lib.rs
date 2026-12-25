@@ -91,7 +91,7 @@ pub fn pipeline_bytes(data: &[u8], sharded: bool) {
             src_off += take;
         }
         out.clear();
-        let (consumed, ok) = process_buffer(&db, &mut ctx, &pending, &mut out, 0);
+        let (consumed, ok) = process_buffer(&db, &mut ctx, &pending, &mut out, 0, 0);
         assert!(
             consumed <= pending.len(),
             "pipeline consumed past the buffer"

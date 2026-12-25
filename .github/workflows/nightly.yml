@@ -19,12 +19,16 @@ jobs:
     name: miri
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The directory pin in rust-toolchain.toml wins over the default
+      # toolchain, so make the nightly selection explicit for cargo.
+      RUSTUP_TOOLCHAIN: nightly
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           components: miri
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Miri (store and timer)
         run: cargo miri test -p chilux-store -p chilux-time
 
@@ -32,34 +36,36 @@ jobs:
     name: sanitizers
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           components: rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: AddressSanitizer
         env:
           RUSTFLAGS: -Zsanitizer=address
-        run: cargo test -p chilux-store -p chilux-proto --target x86_64-unknown-linux-gnu
+        run: cargo test -Zbuild-std -p chilux-store -p chilux-proto --target x86_64-unknown-linux-gnu
       - name: ThreadSanitizer
         env:
           RUSTFLAGS: -Zsanitizer=thread
-        run: cargo test -p chilux-store --target x86_64-unknown-linux-gnu
+        run: cargo test -Zbuild-std -p chilux-store --target x86_64-unknown-linux-gnu
 
   fuzz:
     name: fuzz (long)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: |
             . -> target
             fuzz -> target
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-fuzz
       - name: Fuzz targets
@@ -77,13 +83,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install toolchain
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Build server
         run: cargo build --release -p chilux-server
-      - name: Mixed-load soak (2 minutes)
+      - name: Mixed-load soak (5 minutes)
         run: |
           set -euo pipefail
           ./target/release/chilux --port 6390 --threads 1 --bind 127.0.0.1 &
@@ -91,8 +97,8 @@ jobs:
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           sleep 1
           python3 bench/soak.py --port 6390 --rss-pid "$pid" \
-            --duration 120 --warmup 5 --output soak.json
-      - uses: actions/upload-artifact@v4
+            --duration 300 --warmup 5 --max-slope 10 --output soak.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: soak
           path: soak.json
@@ -103,9 +109,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install rust-audit tooling
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-audit,cargo-deny
       - name: cargo audit
@@ -118,10 +124,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install toolchain
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       # The baseline is machine-specific and only exists after someone runs
       # `cargo xtask bench-check --update` on a dedicated machine. Without it,
       # report that the gate was skipped instead of silently creating one.

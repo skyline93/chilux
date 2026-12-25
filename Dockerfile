@@ -8,10 +8,13 @@
 # `RUSTFLAGS` is a build argument so a release can opt into
 # `-C target-cpu=x86-64-v3` on amd64 while arm64 uses the default baseline.
 
+# The tag is intentionally not pinned to a version: rust-toolchain.toml is the
+# single source of the toolchain version. For a fully reproducible release,
+# pin this line by digest (docker buildx imagetools inspect rust:alpine).
 FROM rust:alpine AS chef
 RUN apk add --no-cache musl-dev
 WORKDIR /src
-RUN cargo install cargo-chef --locked
+RUN cargo install cargo-chef --version 0.1.79 --locked
 
 FROM chef AS planner
 COPY . .
@@ -21,8 +24,10 @@ FROM chef AS builder
 ARG RUSTFLAGS=""
 ENV RUSTFLAGS=${RUSTFLAGS}
 # The recipe only describes the manifests; the real toolchain file is needed so
-# cooking and building use the same compiler.
+# cooking and building use the same compiler. `.cargo` is copied too, so any
+# build flags or aliases apply identically to the cooked dependencies.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY .cargo .cargo
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
@@ -40,9 +45,10 @@ COPY --from=builder --chown=65532:65532 /data /data
 WORKDIR /data
 USER 65532:65532
 EXPOSE 6379
-# There is no shell in scratch; running the binary with --version is the
-# cheapest liveness probe that does not need one.
-HEALTHCHECK --interval=30s --timeout=3s CMD ["/usr/local/bin/chilux", "--version"]
+# There is no shell in scratch, so the binary probes its own port: it connects,
+# sends PING and accepts any RESP reply. Override CHILUX_HEALTHCHECK_PORT when
+# the container is started on a non-default port.
+HEALTHCHECK --interval=30s --timeout=3s CMD ["/usr/local/bin/chilux", "--healthcheck"]
 ENTRYPOINT ["/usr/local/bin/chilux"]
 # The container has to bind on a non-loopback address to be reachable through
 # `-p`; the server prints a warning at startup so this choice stays visible.

@@ -18,6 +18,7 @@ pub(super) fn cmd_auth(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut
     let password = cmd.get(cmd.len() - 1).expect("arity checked");
     if db.check_password(password) {
         ctx.authenticated = true;
+        ctx.auth_generation = db.credential_generation();
         w.ok();
     } else {
         w.error(b"WRONGPASS invalid username-password pair or user is disabled.");
@@ -88,12 +89,19 @@ pub(super) fn cmd_hello(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mu
                 return w.error(b"WRONGPASS invalid username-password pair or user is disabled.");
             }
             ctx.authenticated = true;
+            ctx.auth_generation = db.credential_generation();
             i += 3;
         } else if eq(opt, b"setname") {
             if i + 1 >= cmd.len() {
                 return syntax_error(w);
             }
-            setname = Some(cmd.get(i + 1).expect("bounds checked"));
+            let name = cmd.get(i + 1).expect("bounds checked");
+            if !valid_client_name(name) {
+                return w.error(
+                    b"ERR Client names cannot contain spaces, newlines or special characters.",
+                );
+            }
+            setname = Some(name);
             i += 2;
         } else {
             return syntax_error(w);
@@ -126,6 +134,12 @@ pub(super) fn cmd_hello(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mu
     w.array(0);
 }
 
+/// Client names are printable ASCII without spaces, so they cannot forge
+/// fields in `CLIENT INFO` or the slow log. An empty name clears it.
+fn valid_client_name(name: &[u8]) -> bool {
+    name.iter().all(|byte| (0x21..=0x7e).contains(byte))
+}
+
 pub(super) fn cmd_client(cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx) {
     if cmd.len() < 2 {
         return arity(w, "client");
@@ -141,7 +155,12 @@ pub(super) fn cmd_client(cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
         if cmd.len() != 3 {
             return arity(w, "client|setname");
         }
-        ctx.name = cmd.get(2).expect("arity checked").to_vec();
+        let name = cmd.get(2).expect("arity checked");
+        if !valid_client_name(name) {
+            return w
+                .error(b"ERR Client names cannot contain spaces, newlines or special characters.");
+        }
+        ctx.name = name.to_vec();
         w.ok();
     } else if eq(sub, b"getname") {
         if cmd.len() != 2 {
@@ -250,14 +269,45 @@ const COMMANDS: &[&str] = &[
     "psync",
     "replconf",
     "replicaof",
+    "save",
+    "bgsave",
+    "lastsave",
 ];
 
 pub(super) fn cmd_command(cmd: &Command<'_>, w: &mut Writer<'_>) {
     match cmd.get(1) {
         None => w.array(0),
         Some(sub) if eq(sub, b"count") => w.integer(COMMANDS.len() as i64),
-        Some(sub) if eq(sub, b"docs") || eq(sub, b"info") => w.map(0),
+        Some(sub) if eq(sub, b"info") => cmd_command_info(cmd, w),
+        Some(sub) if eq(sub, b"docs") => w.map(0),
         Some(_) => w.array(0),
+    }
+}
+
+/// Minimal `COMMAND INFO`: name, arity and key positions for implemented
+/// commands, `null` for unknown names. Clients use this for capability and key
+/// discovery; full per-command metadata is not maintained.
+fn cmd_command_info(cmd: &Command<'_>, w: &mut Writer<'_>) {
+    let names: Vec<&[u8]> = (2..cmd.len())
+        .map(|i| cmd.get(i).expect("index in range"))
+        .collect();
+    w.array(names.len());
+    for name in names {
+        let known = COMMANDS
+            .iter()
+            .find(|candidate| eq(name, candidate.as_bytes()));
+        match known {
+            Some(canonical) => {
+                w.array(6);
+                w.bulk(canonical.as_bytes());
+                w.integer(-1); // variadic arity
+                w.array(0); // flags
+                w.integer(1); // first key
+                w.integer(1); // last key
+                w.integer(1); // step
+            }
+            None => w.null(),
+        }
     }
 }
 
@@ -438,8 +488,10 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
             } else if eq(name, b"requirepass") {
                 db.set_requirepass(value);
                 // The client that just chose the password is trusted for this
-                // connection; other existing connections must authenticate.
+                // connection; every other session authenticated with the old
+                // password is invalidated by the generation bump.
                 ctx.authenticated = true;
+                ctx.auth_generation = db.credential_generation();
             } else if eq(name, b"appendonly")
                 || eq(name, b"appendfsync")
                 || eq(name, b"appendfilename")

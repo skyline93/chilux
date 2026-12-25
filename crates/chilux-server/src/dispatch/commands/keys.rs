@@ -13,6 +13,13 @@ pub(crate) fn cmd_flush(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, name: &s
     if cmd.len() > 2 {
         return arity(w, name);
     }
+    if let Some(mode) = cmd.get(1) {
+        // The flush is synchronous either way; accept the Redis modifiers but
+        // reject everything else so a typo cannot destroy the keyspace.
+        if !eq(mode, b"async") && !eq(mode, b"sync") {
+            return syntax_error(w);
+        }
+    }
     db.flush();
     w.ok();
 }

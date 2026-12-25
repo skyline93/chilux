@@ -30,8 +30,11 @@ pub struct ConnCtx {
     /// When the connection was accepted, and when it last did I/O.
     pub created: Instant,
     pub last_active: Instant,
-    /// Whether `AUTH` succeeded (always irrelevant when no password is set).
+    /// Whether `AUTH` succeeded, and the credential generation it used.
+    /// Rotating `requirepass` bumps the generation and invalidates sessions
+    /// authenticated with the old password.
     pub authenticated: bool,
+    pub auth_generation: u64,
 }
 
 impl ConnCtx {
@@ -53,6 +56,7 @@ impl ConnCtx {
             created: Instant::now(),
             last_active: Instant::now(),
             authenticated: false,
+            auth_generation: 0,
         }
     }
 }
@@ -155,6 +159,15 @@ impl Segment {
         rx
     }
 
+    /// Cancel a timer node and release its key copy from the accounting.
+    pub(super) fn cancel_timer(&mut self, idx: u32) {
+        if let Some(timer) = self.wheel.cancel(idx) {
+            self.expires.fetch_sub(1, Ordering::Relaxed);
+            self.timer_bytes = self.timer_bytes.saturating_sub(timer.key.len());
+            self.sync_wheel_memory();
+        }
+    }
+
     /// Attach a timing-wheel node to the current entry.
     pub(super) fn arm(&mut self, hash: u64, key: &[u8], expire_ms: u64) {
         let idx = self.wheel.insert(
@@ -173,13 +186,8 @@ impl Segment {
 
     /// Cancel the timer attached to an entry. The entry still belongs to the caller.
     pub(super) fn disarm(&mut self, entry: &Entry) {
-        let Some(idx) = entry.timer() else {
-            return;
-        };
-        if let Some(timer) = self.wheel.cancel(idx) {
-            self.expires.fetch_sub(1, Ordering::Relaxed);
-            self.timer_bytes = self.timer_bytes.saturating_sub(timer.key.len());
-            self.sync_wheel_memory();
+        if let Some(idx) = entry.timer() {
+            self.cancel_timer(idx);
         }
     }
 
@@ -189,9 +197,7 @@ impl Segment {
             return false;
         };
         if let Some(idx) = timer {
-            if self.wheel.cancel(idx).is_some() {
-                self.expires.fetch_sub(1, Ordering::Relaxed);
-            }
+            self.cancel_timer(idx);
         }
         self.table.set_entry_timer(hash, key, None);
         if !self.table.set_expire(hash, key, expire_ms) {
@@ -207,9 +213,7 @@ impl Segment {
     pub(super) fn take_entry(&mut self, hash: u64, key: &[u8]) -> Option<Entry> {
         let timer = self.table.get(hash, key)?.timer();
         if let Some(idx) = timer {
-            if self.wheel.cancel(idx).is_some() {
-                self.expires.fetch_sub(1, Ordering::Relaxed);
-            }
+            self.cancel_timer(idx);
         }
         self.table.remove(hash, key)
     }
@@ -350,6 +354,7 @@ pub struct Db {
     pub(super) proto_max_bulk_len: AtomicUsize,
     pub(super) requirepass: std::sync::Mutex<Option<Vec<u8>>>,
     pub(super) requirepass_set: AtomicBool,
+    pub(super) auth_generation: AtomicU64,
     pub(super) error_replies: AtomicU64,
     pub(super) active_expire: AtomicBool,
     pub(super) active_scan_at: AtomicU64,

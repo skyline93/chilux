@@ -42,19 +42,21 @@ impl Db {
         }
 
         if si == di {
-            let (outcome, ack) = {
+            let (outcome, acks) = {
                 let mut guard = self.segs[si].write();
                 self.rename_within(
                     &mut guard, src_hash, dst_hash, src, dst, nx, now, now_secs, policy,
                 )
             };
-            wait_ack(ack);
+            for ack in acks {
+                wait_ack(Some(ack));
+            }
             return outcome;
         }
 
         // Acquire the two locks in index order so two concurrent cross-segment
         // renames cannot deadlock.
-        let (outcome, ack) = {
+        let (outcome, acks) = {
             let mut first = self.segs[si.min(di)].write();
             let mut second = self.segs[si.max(di)].write();
             let (src_seg, dst_seg) = if si < di {
@@ -66,7 +68,9 @@ impl Db {
                 src_seg, dst_seg, src_hash, dst_hash, src, dst, nx, now, now_secs, policy,
             )
         };
-        wait_ack(ack);
+        for ack in acks {
+            wait_ack(Some(ack));
+        }
         outcome
     }
 
@@ -83,13 +87,13 @@ impl Db {
         now: u64,
         now_secs: u64,
         policy: EvictionPolicy,
-    ) -> (RenameOutcome, Option<Receiver<()>>) {
+    ) -> (RenameOutcome, Vec<Receiver<()>>) {
         let (value, expire) = match seg.table.get(src_hash, src) {
-            None => return (RenameOutcome::NoSource, None),
+            None => return (RenameOutcome::NoSource, Vec::new()),
             Some(e) if e.is_expired(now) => {
                 seg.take_entry(src_hash, src);
                 self.expired_keys.fetch_add(1, Ordering::Relaxed);
-                return (RenameOutcome::NoSource, None);
+                return (RenameOutcome::NoSource, Vec::new());
             }
             Some(e) => (e.value().to_vec(), e.expire_ms()),
         };
@@ -103,14 +107,27 @@ impl Db {
             self.expired_keys.fetch_add(1, Ordering::Relaxed);
         }
         if nx && seg.table.get(dst_hash, dst).is_some() {
-            return (RenameOutcome::DestinationExists, None);
+            return (RenameOutcome::DestinationExists, Vec::new());
         }
 
+        // The destination may land in a segment with nothing left to evict;
+        // make room from other segments while both locks are held (try_write
+        // skips the locked ones, so the source cannot be evicted).
+        let growth = if seg.table.get(dst_hash, dst).is_some() {
+            0
+        } else {
+            seg.table.slot_growth_for_insert()
+        };
+        self.evict_globally(
+            policy,
+            now_secs,
+            chilux_store::ENTRY_HEADER_LEN + dst.len() + value.len() + growth,
+        );
         let mut entry = Entry::new(dst_hash, dst, &value, expire);
         entry.set_lru(now_secs as u32);
         let (_, evicted) = match seg.insert_entry(entry, dst, expire, policy, now_secs) {
             Ok(done) => done,
-            Err(_) => return (RenameOutcome::Oom, None),
+            Err(_) => return (RenameOutcome::Oom, Vec::new()),
         };
         let ack = seg.log(Record::Rename {
             src: src.to_vec(),
@@ -123,7 +140,7 @@ impl Db {
                 .fetch_add(evicted as u64, Ordering::Relaxed);
         }
         seg.take_entry(src_hash, src);
-        (RenameOutcome::Renamed, ack)
+        (RenameOutcome::Renamed, ack.into_iter().collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -139,14 +156,14 @@ impl Db {
         now: u64,
         now_secs: u64,
         policy: EvictionPolicy,
-    ) -> (RenameOutcome, Option<Receiver<()>>) {
+    ) -> (RenameOutcome, Vec<Receiver<()>>) {
         // Source must exist and be live.
         let (value, expire) = match src_seg.table.get(src_hash, src) {
-            None => return (RenameOutcome::NoSource, None),
+            None => return (RenameOutcome::NoSource, Vec::new()),
             Some(e) if e.is_expired(now) => {
                 src_seg.take_entry(src_hash, src);
                 self.expired_keys.fetch_add(1, Ordering::Relaxed);
-                return (RenameOutcome::NoSource, None);
+                return (RenameOutcome::NoSource, Vec::new());
             }
             Some(e) => (e.value().to_vec(), e.expire_ms()),
         };
@@ -161,31 +178,48 @@ impl Db {
             self.expired_keys.fetch_add(1, Ordering::Relaxed);
         }
         if nx && dst_seg.table.get(dst_hash, dst).is_some() {
-            return (RenameOutcome::DestinationExists, None);
+            return (RenameOutcome::DestinationExists, Vec::new());
         }
 
+        let growth = if dst_seg.table.get(dst_hash, dst).is_some() {
+            0
+        } else {
+            dst_seg.table.slot_growth_for_insert()
+        };
+        self.evict_globally(
+            policy,
+            now_secs,
+            chilux_store::ENTRY_HEADER_LEN + dst.len() + value.len() + growth,
+        );
         let mut entry = Entry::new(dst_hash, dst, &value, expire);
         entry.set_lru(now_secs as u32);
         let (_, evicted) = match dst_seg.insert_entry(entry, dst, expire, policy, now_secs) {
             Ok(done) => done,
-            Err(_) => return (RenameOutcome::Oom, None),
+            Err(_) => return (RenameOutcome::Oom, Vec::new()),
         };
-        let ack = dst_seg.log(Record::Rename {
+        let mut acks = Vec::new();
+        if let Some(ack) = dst_seg.log(Record::Rename {
             src: src.to_vec(),
             dst: dst.to_vec(),
             value,
             expire_unix_ms: expire_to_unix(now, expire),
-        });
+        }) {
+            acks.push(ack);
+        }
         if evicted > 0 {
             self.evicted_keys
                 .fetch_add(evicted as u64, Ordering::Relaxed);
         }
 
-        // The destination is in place before the source disappears. Both
-        // segments stay locked, so no reader can observe the intermediate state
-        // across the two segments.
+        // The destination is in place before the source disappears. Journal
+        // the source deletion on the source segment as well: a full sync
+        // snapshots shards one by one, and without a record on this shard the
+        // replica can keep both keys.
+        if let Some(ack) = src_seg.log(Record::Del { key: src.to_vec() }) {
+            acks.push(ack);
+        }
         src_seg.take_entry(src_hash, src);
-        (RenameOutcome::Renamed, ack)
+        (RenameOutcome::Renamed, acks)
     }
 
     /// Pick a random unexpired key.

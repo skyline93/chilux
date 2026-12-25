@@ -77,7 +77,11 @@ impl Db {
     fn replay_set(&self, key: &[u8], value: &[u8], expire_unix_ms: u64) {
         let now = self.now_ms();
         if expire_unix_ms != 0 && expire_unix_ms <= wall_now_ms() as u64 {
-            return; // already expired: absent after replay
+            // The record says "write, then expire immediately". The journal is
+            // replayed in order, so a previous value for this key must go.
+            let hash = self.hash(key);
+            self.seg(hash).write().take_entry(hash, key);
+            return;
         }
         let expire = if expire_unix_ms == 0 {
             0
@@ -147,16 +151,21 @@ impl Db {
     ///
     /// Unlike [`Db::replay_record`], this path runs while the server is live, so it goes
     /// through the normal write path and is journaled if journaling is enabled.
-    pub fn load_runtime_set(&self, key: &[u8], value: &[u8], expire_unix_ms: u64) {
+    pub fn load_runtime_set(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        expire_unix_ms: u64,
+    ) -> Result<(), OutOfMemory> {
         if expire_unix_ms != 0 && expire_unix_ms <= wall_now_ms() as u64 {
             self.remove(key);
-            return;
+            return Ok(());
         }
         let expire = if expire_unix_ms == 0 {
             0
         } else {
             self.expire_at_unix_ms(expire_unix_ms as i64)
         };
-        let _ = self.set(key, value, expire);
+        self.set(key, value, expire).map(|_| ())
     }
 }

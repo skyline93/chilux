@@ -13,9 +13,17 @@ docker build -t chilux .
 
 The image builds dependencies with `cargo-chef`, so a source-only change reuses the
 compiled dependency layer. It runs as UID/GID `65532`, has OCI labels, and ships a
-`HEALTHCHECK` that runs `chilux --version` (the scratch image has no shell). The working
+`HEALTHCHECK` that runs `chilux --healthcheck`: the binary connects to the local port,
+sends `PING` and accepts any RESP reply (including `NOAUTH`), so a dead event loop fails
+the probe. The scratch image has no shell, so no external client is needed. The working
 directory is `/data`, owned by the runtime user, so persistence flags can write there.
 The toolchain comes from `rust-toolchain.toml`; the base image does not pin it separately.
+If the container is started on a non-default port, also set
+`CHILUX_HEALTHCHECK_PORT` for the probe.
+
+For authentication, prefer mounting a password file and using
+`--requirepass-file /run/secrets/...` (or the `CHILUX_REQUIREPASS` environment variable)
+over `--requirepass`, which is visible in the container's command line.
 
 Start the server:
 
@@ -41,8 +49,10 @@ Notes:
 - The build produces a binary for the build platform (`linux/amd64` or `linux/arm64`).
   Use `docker buildx build --platform linux/amd64` or `--platform linux/arm64` (with QEMU
   registered) to target another architecture. Releases publish both architectures.
-- The published amd64 binary is built with `-C target-cpu=x86-64-v3`; pass
-  `--build-arg RUSTFLAGS="-C target-cpu=x86-64-v3"` to reproduce it.
+- Releases publish a portable `x86_64-linux-musl` build, an
+  `x86_64_v3-linux-musl` build (`-C target-cpu=x86-64-v3`, requires AVX2/BMI2) and an
+  `aarch64-linux-musl` build. Pass
+  `--build-arg RUSTFLAGS="-C target-cpu=x86-64-v3"` to reproduce the v3 variant.
 
 ### Container + benchmark in one command
 

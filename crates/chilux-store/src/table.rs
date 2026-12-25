@@ -153,12 +153,16 @@ impl Table {
             return Ok(old);
         }
 
-        // Grow (and account the new slot array) before reserving the entry, so
-        // the admission check sees the full cost of storing this key.
-        self.grow_if_needed();
+        // A rejected insert must not allocate (and permanently account) a new
+        // slot array: check the entry and its projected growth first.
+        let growth = self.slot_growth_for_insert();
+        if !self.budget.would_fit(new_size.saturating_add(growth)) {
+            return Err(entry);
+        }
         if !self.budget.try_reserve(new_size) {
             return Err(entry);
         }
+        self.grow_if_needed();
         let expires = entry.header().has_expire();
 
         let mask = self.slots.len() - 1;
@@ -516,6 +520,7 @@ impl Table {
         }
 
         let new_cap = cap * 2;
+        let old_bytes = self.slots.capacity() * core::mem::size_of::<Slot>();
         let mut fresh = vec_slots(new_cap);
         let mask = new_cap - 1;
         for mut slot in core::mem::take(&mut self.slots) {
@@ -530,7 +535,6 @@ impl Table {
                 };
             }
         }
-        let old_bytes = self.slots.capacity() * core::mem::size_of::<Slot>();
         let new_bytes = fresh.capacity() * core::mem::size_of::<Slot>();
         self.slots = fresh;
         self.budget.add_overhead(new_bytes - old_bytes);

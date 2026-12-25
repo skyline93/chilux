@@ -59,6 +59,13 @@ pub fn spawn(db: Arc<Db>, bind: &str, port: u16) -> std::io::Result<()> {
 const MAX_CONNECTIONS: usize = 16;
 
 fn serve(listener: TcpListener, db: Arc<Db>) {
+    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
@@ -66,24 +73,25 @@ fn serve(listener: TcpListener, db: Arc<Db>) {
         };
         let current = active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         if current > MAX_CONNECTIONS {
+            // The guard is not created yet; undo the increment and answer
+            // without blocking the accept loop.
             active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-            let _ = stream.write_all(
+            let _ = stream.set_nonblocking(true);
+            let _ = stream.write(
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
             continue;
         }
         let db = Arc::clone(&db);
-        let counter = Arc::clone(&active);
-        let spawned = std::thread::Builder::new()
+        let guard = ActiveGuard(Arc::clone(&active));
+        // If the spawn fails, the closure (and its guard) is dropped and the
+        // active counter is decremented automatically.
+        let _ = std::thread::Builder::new()
             .name("chilux-metrics-conn".into())
             .spawn(move || {
+                let _guard = guard;
                 handle(&mut stream, &db);
-                counter.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             });
-        if spawned.is_err() {
-            active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        }
     }
 }
 
@@ -94,9 +102,15 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::with_capacity(2048);
     loop {
-        request.clear();
-        // Read until the header terminator; simple scrapers send one small request.
-        loop {
+        // Read until the header terminator. Bytes after it stay buffered for
+        // the next request on a keep-alive connection.
+        let end = loop {
+            if let Some(end) = header_end(&request) {
+                break end;
+            }
+            if request.len() > 8192 {
+                return;
+            }
             let mut chunk = [0u8; 1024];
             let n = match stream.read(&mut chunk) {
                 Ok(0) => return,
@@ -104,12 +118,10 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
                 Err(_) => return,
             };
             request.extend_from_slice(&chunk[..n]);
-            if request.windows(4).any(|w| w == b"\r\n\r\n") || request.len() > 8192 {
-                break;
-            }
-        }
+        };
+        let one: Vec<u8> = request.drain(..end).collect();
 
-        let first_line = request
+        let first_line = one
             .split(|b| *b == b'\r' || *b == b'\n')
             .next()
             .unwrap_or(&[]);
@@ -117,15 +129,15 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
         let method = parts.next().unwrap_or(&[]);
         let version = parts.nth(1).unwrap_or(&[]);
         let head = method.eq_ignore_ascii_case(b"HEAD");
-        let keep_alive = if contains_ci(&request, b"connection: close") {
+        let keep_alive = if contains_ci(&one, b"connection: close") {
             false
-        } else if contains_ci(&request, b"connection: keep-alive") {
+        } else if contains_ci(&one, b"connection: keep-alive") {
             true
         } else {
             version.eq_ignore_ascii_case(b"HTTP/1.1")
         };
 
-        let (status, body) = route(&request, db);
+        let (status, body) = route(&one, db);
         let mut response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
              Content-Length: {}\r\nConnection: {}\r\n\r\n",
@@ -141,6 +153,13 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
             return;
         }
     }
+}
+
+/// Index just past the `\r\n\r\n` that ends the request header.
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
 }
 
 fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {

@@ -51,6 +51,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if cfg.healthcheck {
+        let port = std::env::var("CHILUX_HEALTHCHECK_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(cfg.port);
+        let bind = std::env::var("CHILUX_HEALTHCHECK_BIND").unwrap_or_else(|_| cfg.bind.clone());
+        return if chilux_server::health::run(&bind, port) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     // The backend is resolved at runtime. When io_uring is requested but the kernel, seccomp
     // filter or build features do not support it, the reason is reported and the readiness
     // backend is used so the server still starts.
@@ -79,7 +92,14 @@ fn main() -> ExitCode {
     db.set_client_output_buffer_limit(cfg.client_output_buffer_limit);
     db.set_bind(&cfg.bind);
     db.set_proto_max_bulk_len(cfg.proto_max_bulk_len);
-    db.set_requirepass(cfg.requirepass.as_bytes());
+    let requirepass = match cfg.resolved_requirepass() {
+        Ok(password) => password,
+        Err(err) => {
+            eprintln!("chilux: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    db.set_requirepass(&requirepass);
     warn_on_public_bind(&cfg.bind);
 
     if let Some((host, port)) = &cfg.replicaof {
@@ -113,7 +133,7 @@ fn warn_on_public_bind(bind: &str) {
         bind == "localhost" || bind.starts_with("127.") || bind == "::1" || bind == "[::1]";
     if !loopback {
         eprintln!(
-            "chilux: warning: binding to {bind} accepts connections from other hosts;              use a firewall or --bind 127.0.0.1 when that is not intended"
+            "chilux: warning: binding to {bind} accepts connections from other hosts; use a firewall or --bind 127.0.0.1 when that is not intended"
         );
     }
 }

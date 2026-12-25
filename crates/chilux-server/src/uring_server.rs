@@ -608,9 +608,19 @@ impl Server {
             client.ctx.rbuf_cap = client.conn.read_capacity();
             client.ctx.wbuf_len = client.conn.output_len();
             client.ctx.wbuf_cap = client.conn.output_capacity();
+            let already_sent = client
+                .conn
+                .output_len()
+                .saturating_sub(client.conn.backlog());
             let (buf, wbuf) = client.conn.split();
-            let (off, ok) =
-                process_buffer(&self.db, &mut client.ctx, buf, wbuf, self.net.write_buf_max);
+            let (off, ok) = process_buffer(
+                &self.db,
+                &mut client.ctx,
+                buf,
+                wbuf,
+                self.net.write_buf_max,
+                already_sent,
+            );
             client.conn.consume(off);
             client.ctx.wbuf_len = client.conn.output_len();
             client.ctx.wbuf_cap = client.conn.output_capacity();
@@ -735,6 +745,7 @@ impl Server {
                 client.closing = true;
             } else {
                 output = result as usize;
+                client.ctx.last_active = Instant::now();
                 client.send_off += result as usize;
                 if client.send_off >= client.out.len() {
                     client.out.clear();
@@ -818,6 +829,7 @@ impl Server {
             .filter_map(|(idx, client)| {
                 client
                     .as_ref()
+                    .filter(|c| c.replica.is_none())
                     .filter(|c| now.duration_since(c.ctx.last_active) >= limit)
                     .map(|_| idx)
             })
@@ -834,33 +846,47 @@ impl Server {
     /// Graceful shutdown: stop reading, give queued sends up to two seconds to
     /// complete, then close every connection.
     fn shutdown_drain(&mut self) -> io::Result<()> {
-        for idx in 0..self.clients.len() {
-            if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
-                client.closing = true;
-            }
-            self.maybe_send(idx);
-            self.maybe_finish_close(idx);
-        }
-        // Bound the wait even when a send never completes.
-        self.timer_spec = types::Timespec::from(Duration::from_secs(2));
-        let spec: *const types::Timespec = std::ptr::from_ref(&self.timer_spec);
-        self.timer_armed = true;
-        self.ring.push(
-            opcode::Timeout::new(spec)
-                .build()
-                .user_data(ud(OP_TIMER, 0)),
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
         loop {
+            for idx in 0..self.clients.len() {
+                if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                    client.closing = true;
+                }
+                self.maybe_send(idx);
+                self.maybe_finish_close(idx);
+            }
             let busy = self
                 .clients
                 .iter()
                 .flatten()
                 .any(|client| client.send_inflight || client.conn.backlog() > 0);
-            if !busy || !self.timer_armed {
+            if !busy || Instant::now() >= deadline {
                 break;
+            }
+            // Never rewrite `timer_spec` while an existing timer is pending;
+            // it is read by the kernel until its completion returns. An armed
+            // timer (TTL or idle) is already short, so rely on it.
+            if !self.timer_armed {
+                self.timer_spec = types::Timespec::from(Duration::from_millis(100));
+                let spec: *const types::Timespec = std::ptr::from_ref(&self.timer_spec);
+                self.timer_armed = true;
+                self.ring.push(
+                    opcode::Timeout::new(spec)
+                        .build()
+                        .user_data(ud(OP_TIMER, 0)),
+                );
             }
             self.ring.wait_one()?;
             self.wait_batch();
+        }
+        // A send that is still in flight may be read by the kernel after this
+        // function returns. The process is exiting, so leak that buffer rather
+        // than freeing memory the ring may still reference.
+        for client in self.clients.iter_mut().flatten() {
+            if client.send_inflight {
+                let pending = std::mem::take(&mut client.out);
+                let _ = Box::leak(pending.into_boxed_slice());
+            }
         }
         for idx in 0..self.clients.len() {
             self.close(idx);

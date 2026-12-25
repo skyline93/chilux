@@ -170,6 +170,35 @@ impl Db {
         Ok(old.filter(|e| !e.is_expired(now)))
     }
 
+    /// Pre-check that an `MSET` can store every pair under `noeviction`.
+    ///
+    /// The real writes still go through the normal admission path; this only
+    /// prevents the common partial-write case where the budget runs out after
+    /// some pairs have already been applied and journaled.
+    pub fn mset_precheck(&self, pairs: &[(&[u8], &[u8])]) -> bool {
+        if self.policy() != EvictionPolicy::NoEviction || !self.budget.is_limited() {
+            return true;
+        }
+        let mut total = 0usize;
+        for (key, value) in pairs {
+            let hash = self.hash(key);
+            let guard = self.seg(hash).read();
+            let existing = guard.table.get(hash, key);
+            let growth = if existing.is_some() {
+                0
+            } else {
+                guard.table.slot_growth_for_insert()
+            };
+            let new_size = chilux_store::ENTRY_HEADER_LEN + key.len() + value.len();
+            let old_size = existing.map_or(0, |entry| entry.total_len());
+            total = total
+                .saturating_add(new_size)
+                .saturating_sub(old_size)
+                .saturating_add(growth);
+        }
+        self.budget.would_fit(total)
+    }
+
     /// Conditional SET performed under **one** segment write lock.
     ///
     /// `NX`/`XX`, `KEEPTTL`, the expiry, and the insert are one critical
@@ -219,6 +248,26 @@ impl Db {
         let now = self.now_ms();
         let now_secs = now / 1000;
         let policy = self.policy();
+        // A conditional write that will not store must not evict live keys.
+        // This is a pre-check; the authoritative condition is re-evaluated
+        // under the write lock below.
+        if nx || xx {
+            let guard = self.seg(hash).read();
+            let live = guard
+                .table
+                .get(hash, key)
+                .filter(|entry| !entry.is_expired(now));
+            let exists = live.is_some();
+            if (nx && exists) || (xx && !exists) {
+                let old = if want_old {
+                    live.map(|entry| entry.value().to_vec())
+                } else {
+                    None
+                };
+                return Ok(SetOutcome { stored: false, old });
+            }
+        }
+
         self.evict_globally(
             policy,
             now_secs,

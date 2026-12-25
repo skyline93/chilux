@@ -4,10 +4,9 @@ on:
   push:
     tags: ["v*"]
 
+# Read-only by default; only the publish job gets write/OIDC scopes.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,39 +17,48 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # The toolchain version comes from rust-toolchain.toml; do not repeat it here.
       - name: Install toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
       - name: Check
         run: cargo xtask ci
 
   build:
-    name: build ${{ matrix.arch }}
+    name: build ${{ matrix.suffix }}
     needs: check
     strategy:
       fail-fast: true
       matrix:
         include:
+          # Default baseline build: runs on any x86_64 CPU.
           - platform: linux/amd64
-            arch: x86_64
+            suffix: x86_64-linux-musl
+            docker_suffix: x86_64
+            rustflags: ""
+          # Optional faster build; requires AVX2/BMI2 (Haswell or newer).
+          - platform: linux/amd64
+            suffix: x86_64_v3-linux-musl
+            docker_suffix: x86_64-v3
             rustflags: "-C target-cpu=x86-64-v3"
           - platform: linux/arm64
-            arch: aarch64
+            suffix: aarch64-linux-musl
+            docker_suffix: aarch64
             rustflags: ""
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The arm64 leg runs cargo-chef and a fat-LTO build under QEMU.
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # arm64 is built through QEMU on the amd64 runner.
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       # The image is built from the tagged commit; the binary is extracted from
       # it, so the release asset is exactly the statically linked executable.
@@ -60,25 +68,29 @@ jobs:
             --platform "${{ matrix.platform }}" \
             --load \
             --build-arg RUSTFLAGS="${{ matrix.rustflags }}" \
-            -t "chilux:${GITHUB_REF_NAME}-${{ matrix.arch }}" \
+            -t "chilux:${GITHUB_REF_NAME}-${{ matrix.docker_suffix }}" \
             .
 
       - name: Collect release artifact
+        env:
+          TAG: ${{ github.ref_name }}
+          SUFFIX: ${{ matrix.suffix }}
+          PLATFORM: ${{ matrix.platform }}
+          DOCKER_SUFFIX: ${{ matrix.docker_suffix }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cid="$(docker create --platform "${{ matrix.platform }}" "chilux:${GITHUB_REF_NAME}-${{ matrix.arch }}")"
+          cid="$(docker create --platform "$PLATFORM" "chilux:${TAG}-${DOCKER_SUFFIX}")"
           docker cp "$cid:/usr/local/bin/chilux" dist/chilux
           docker rm "$cid"
           chmod +x dist/chilux
-          tar -C dist -czf \
-            "dist/chilux-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux-musl.tar.gz" chilux
+          tar -C dist -czf "dist/chilux-${TAG}-${SUFFIX}.tar.gz" chilux
           rm dist/chilux
           ls -l dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: chilux-${{ matrix.arch }}
+          name: chilux-${{ matrix.suffix }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -87,8 +99,14 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -100,15 +118,19 @@ jobs:
           sha256sum ./*.tar.gz > SHA256SUMS
           ls -l
 
-      - name: Generate SBOM
-        uses: anchore/sbom-action@v0
+      - name: Install SBOM tool
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
-          path: dist
-          format: spdx-json
-          output-file: dist/chilux-${{ github.ref_name }}.spdx.json
-          artifact-name: ""
+          tool: cargo-sbom@0.10.0
 
-      - uses: sigstore/cosign-installer@v3
+      - name: Generate SBOM from Cargo.lock
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cargo-sbom > "dist/chilux-${TAG}.spdx.json"
+
+      - uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
 
       - name: Sign release artifacts (keyless)
         run: |
@@ -121,15 +143,16 @@ jobs:
           done
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
           subject-path: dist/*.tar.gz
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" \
+          gh release create "$TAG" \
             dist/*.tar.gz dist/SHA256SUMS dist/*.sig dist/*.pem dist/*.spdx.json \
-            --title "chilux ${{ github.ref_name }}" \
+            --title "chilux $TAG" \
             --generate-notes

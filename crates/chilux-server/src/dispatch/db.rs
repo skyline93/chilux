@@ -59,6 +59,7 @@ impl Db {
             proto_max_bulk_len: AtomicUsize::new(512 * 1024 * 1024),
             requirepass: std::sync::Mutex::new(None),
             requirepass_set: AtomicBool::new(false),
+            auth_generation: AtomicU64::new(0),
             error_replies: AtomicU64::new(0),
             active_expire: AtomicBool::new(true),
             active_scan_at: AtomicU64::new(0),
@@ -252,6 +253,9 @@ impl Db {
     }
 
     /// Set or clear the password required from new connections.
+    ///
+    /// Every change bumps the credential generation, which invalidates
+    /// connections that authenticated with the previous password.
     pub fn set_requirepass(&self, password: &[u8]) {
         let mut slot = self.requirepass.lock().expect("requirepass lock poisoned");
         if password.is_empty() {
@@ -261,6 +265,12 @@ impl Db {
             *slot = Some(password.to_vec());
             self.requirepass_set.store(true, Ordering::Release);
         }
+        self.auth_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Credential generation used by [`Db::set_requirepass`].
+    pub fn credential_generation(&self) -> u64 {
+        self.auth_generation.load(Ordering::Acquire)
     }
 
     /// Whether a password is configured.
@@ -448,14 +458,19 @@ impl Db {
             .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) as usize)
             % n;
         let mut evicted = 0usize;
+        let mut acks = Vec::new();
         while evicted < MAX_GLOBAL_EVICTIONS && self.budget.deficit(bytes) > 0 {
             let mut progressed = false;
             for k in 0..n {
                 let seg = &self.segs[(start + k) % n];
                 if let Some(mut guard) = seg.try_write() {
                     if let Some(victim) = guard.table.evict(policy, now_secs, EVICTION_SAMPLES) {
+                        let key = victim.key().to_vec();
                         guard.disarm(&victim);
                         drop(victim);
+                        if let Some(ack) = guard.log(Record::Del { key }) {
+                            acks.push(ack);
+                        }
                         evicted += 1;
                         progressed = true;
                     }
@@ -467,6 +482,9 @@ impl Db {
             if !progressed {
                 break;
             }
+        }
+        for ack in acks {
+            wait_ack(Some(ack));
         }
         if evicted > 0 {
             self.evicted_keys

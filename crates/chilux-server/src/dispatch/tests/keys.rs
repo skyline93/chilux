@@ -401,3 +401,36 @@ fn rename_moves_value_and_ttl_across_segments() {
     assert_eq!(db.get(&src).expect("source kept").value(), b"other");
     assert_eq!(db.get(&dst).expect("destination kept").value(), b"value");
 }
+
+#[test]
+fn ttl_churn_does_not_leak_accounted_memory() {
+    let db = Db::new(0);
+    db.set(b"k", b"v", 10_000).expect("set");
+    // Let the wheel's free/pending vectors reach their steady capacity first.
+    for _ in 0..16 {
+        assert!(db.set_expire_live(b"k", 20_000));
+        assert!(db.persist(b"k"));
+    }
+    let baseline = db.memory_breakdown().total();
+
+    for _ in 0..1_000 {
+        assert!(db.set_expire_live(b"k", 20_000));
+        assert!(db.persist(b"k"));
+    }
+    assert_eq!(db.memory_breakdown().total(), baseline);
+
+    for _ in 0..16 {
+        db.set(b"k", b"v", 20_000).expect("set");
+        assert!(db.remove(b"k"));
+        db.set(b"k", b"v", 0).expect("set");
+        assert!(db.set_expire_live(b"k", 20_000));
+    }
+    let baseline = db.memory_breakdown().total();
+    for _ in 0..1_000 {
+        db.set(b"k", b"v", 20_000).expect("set");
+        assert!(db.remove(b"k"));
+        db.set(b"k", b"v", 0).expect("set");
+        assert!(db.set_expire_live(b"k", 20_000));
+    }
+    assert_eq!(db.memory_breakdown().total(), baseline);
+}

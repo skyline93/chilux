@@ -70,7 +70,7 @@ pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCt
     }
 
     if db.requirepass_enabled()
-        && !ctx.authenticated
+        && !(ctx.authenticated && ctx.auth_generation == db.credential_generation())
         && !(eq(name, b"auth") || eq(name, b"hello") || eq(name, b"quit") || eq(name, b"reset"))
     {
         return w.error(b"NOAUTH Authentication required.");

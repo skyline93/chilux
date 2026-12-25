@@ -153,7 +153,7 @@ impl Conn {
     /// Whether pending output has reached the hard limit; the caller should
     /// finish flushing and close the connection.
     pub fn over_output_limit(&self) -> bool {
-        self.write_max != 0 && self.wbuf.len() >= self.write_max
+        self.write_max != 0 && self.backlog() >= self.write_max
     }
 
     /// Bytes currently in the write buffer (sent and unsent).
