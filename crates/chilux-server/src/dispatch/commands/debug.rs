@@ -72,6 +72,9 @@ pub(crate) fn cmd_reset(cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx
     ctx.version = RespVersion::V2;
     ctx.name.clear();
     ctx.closing = false;
+    // Redis discards authentication on RESET.
+    ctx.authenticated = false;
+    ctx.auth_generation = 0;
     w.set_version(RespVersion::V2);
     w.simple(b"RESET");
 }

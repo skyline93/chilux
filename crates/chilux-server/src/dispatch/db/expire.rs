@@ -91,11 +91,14 @@ impl Db {
         let now = self.now_ms();
         let now_secs = now / 1000;
         let policy = self.policy();
-        self.evict_globally(
+        let evict_acks = self.evict_globally(
             policy,
             now_secs,
             self.required_bytes(hash, key, suffix.len()),
         );
+        for evicted_ack in evict_acks {
+            wait_ack(Some(evicted_ack));
+        }
         let mut seg = self.seg(hash).write();
 
         let (live, expire, old_len) = match seg.table.get(hash, key) {
@@ -143,7 +146,10 @@ impl Db {
         let now = self.now_ms();
         let now_secs = now / 1000;
         let policy = self.policy();
-        self.evict_globally(policy, now_secs, self.required_bytes(hash, key, 20));
+        let evict_acks = self.evict_globally(policy, now_secs, self.required_bytes(hash, key, 20));
+        for evicted_ack in evict_acks {
+            wait_ack(Some(evicted_ack));
+        }
         let mut seg = self.seg(hash).write();
 
         let (cur, expire) = match seg.table.get(hash, key) {

@@ -118,7 +118,7 @@ impl Db {
         } else {
             seg.table.slot_growth_for_insert()
         };
-        self.evict_globally(
+        let mut acks = self.evict_globally(
             policy,
             now_secs,
             chilux_store::ENTRY_HEADER_LEN + dst.len() + value.len() + growth,
@@ -140,7 +140,10 @@ impl Db {
                 .fetch_add(evicted as u64, Ordering::Relaxed);
         }
         seg.take_entry(src_hash, src);
-        (RenameOutcome::Renamed, ack.into_iter().collect())
+        if let Some(ack) = ack {
+            acks.push(ack);
+        }
+        (RenameOutcome::Renamed, acks)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -186,7 +189,7 @@ impl Db {
         } else {
             dst_seg.table.slot_growth_for_insert()
         };
-        self.evict_globally(
+        let mut acks = self.evict_globally(
             policy,
             now_secs,
             chilux_store::ENTRY_HEADER_LEN + dst.len() + value.len() + growth,
@@ -197,7 +200,6 @@ impl Db {
             Ok(done) => done,
             Err(_) => return (RenameOutcome::Oom, Vec::new()),
         };
-        let mut acks = Vec::new();
         if let Some(ack) = dst_seg.log(Record::Rename {
             src: src.to_vec(),
             dst: dst.to_vec(),

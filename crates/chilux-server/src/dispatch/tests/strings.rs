@@ -227,3 +227,36 @@ fn mset_mget_del_exists_type() {
         "-ERR wrong number of arguments for 'unlink' command\r\n"
     );
 }
+
+#[test]
+fn mset_is_all_or_nothing_and_deduplicates_keys() {
+    // Three new keys fit in the initial slot array; four do not.
+    let db = Db::new(21_000);
+    let value = [b'x'; 100];
+    assert!(
+        db.mset(&[(b"a", &value[..]), (b"b", &value[..]), (b"c", &value[..])])
+            .is_ok()
+    );
+    assert!(db.get(b"a").is_some());
+    assert!(db.get(b"c").is_some());
+
+    let db = Db::new(21_000);
+    let failed = db.mset(&[
+        (b"a", &value[..]),
+        (b"b", &value[..]),
+        (b"c", &value[..]),
+        (b"d", &value[..]),
+    ]);
+    assert!(failed.is_err());
+    assert!(
+        db.get(b"a").is_none(),
+        "a partial MSET wrote the first pair"
+    );
+    assert!(db.get(b"d").is_none());
+
+    // Duplicate keys cost one entry and keep the last value.
+    let db = Db::new(0);
+    db.mset(&[(b"k", b"first"), (b"k", b"second")])
+        .expect("mset");
+    assert_eq!(db.get(b"k").expect("value").value(), b"second");
+}

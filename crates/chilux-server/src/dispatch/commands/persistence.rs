@@ -52,16 +52,24 @@ pub(crate) fn cmd_bgsave(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
             .store(false, Ordering::Release);
         return w.error(b"ERR persistence is not ready");
     };
+    struct FlagGuard(Arc<crate::persist::PersistStatus>);
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            self.0.bgsave_in_progress.store(false, Ordering::Release);
+        }
+    }
+
     let cfg = persistence.cfg.clone();
     let status = Arc::clone(&persistence.status);
     let flag = Arc::clone(&persistence.status);
     let spawned = std::thread::Builder::new()
         .name("chilux-bgsave".into())
         .spawn(move || {
+            // Clears the in-progress flag on both normal return and unwind.
+            let _guard = FlagGuard(Arc::clone(&status));
             let started = std::time::Instant::now();
             let ok = crate::persist::write_snapshot(&db, &cfg).is_ok();
             record_save(&status, started.elapsed().as_millis() as u64, ok);
-            status.bgsave_in_progress.store(false, Ordering::Release);
         });
     if spawned.is_err() {
         flag.bgsave_in_progress.store(false, Ordering::Release);

@@ -41,7 +41,7 @@ one initial slot array and timing wheel (tens of KiB).
 
 | Flag | Default | Description |
 |---|---|---|
-| `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` from new connections. Visible in the process list; prefer `--requirepass-file` or `CHILUX_REQUIREPASS`. Without a password, `AUTH` returns the Redis "no password is set" error. `CONFIG SET requirepass` changes it at runtime and invalidates sessions authenticated with the old password; an empty value disables authentication. |
+| `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` from new connections. Visible in the process list; prefer `--requirepass-file` or `CHILUX_REQUIREPASS`. Without a password, `AUTH` returns the Redis "no password is set" error. `CONFIG SET requirepass` changes it at runtime and invalidates sessions authenticated with the old password; an empty value disables authentication. `CONFIG GET requirepass` reports `******` while a password is set (the value is never echoed). |
 | `--requirepass-file PATH` | none | Read the password from a file (one trailing newline is ignored). Takes precedence over `CHILUX_REQUIREPASS` and `--requirepass`. |
 
 The password source precedence is `--requirepass-file`, then the

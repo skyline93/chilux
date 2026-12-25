@@ -48,13 +48,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - TTL polling wakes at the next real deadline instead of every 50 ms per worker.
 - Linux worker affinity reads the cgroup CPU set and no longer ignores failures.
 
-- Second review pass: timer-key memory is released on `EXPIRE`/`DEL`, slot-array
-  rehash no longer double-counts overhead, rejected inserts do not allocate a slot
-  array, `GETEX` and `MSET` admission are atomic or pre-checked, full-sync and
-  cross-segment eviction/rename records are journaled, `requirepass` rotation
-  invalidates old sessions, `FLUSHDB`/`FLUSHALL` reject unknown arguments, client
-  names are validated, and the metrics keep-alive path no longer drops pipelined
-  bytes.
+- Review follow-ups: timer-key memory is released on `EXPIRE`/`DEL`, slot-array
+  allocation is reserved with the entry under one admission CAS, `MSET` applies
+  the whole batch under one set of segment locks, SAVE/BGSAVE without a journal
+  takes a consistent all-shard snapshot, `CONFIG SET` validates every pair before
+  applying, `CONFIG GET requirepass` redacts the credential, the base image is
+  pinned by digest, and the metrics endpoint bounds keep-alive connections and
+  rejects bodies/methods that would desynchronise framing.
 - `--requirepass-file` and `CHILUX_REQUIREPASS` are the preferred password sources;
   `--healthcheck` probes the listener and is used by the container health check.
 

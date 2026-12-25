@@ -439,18 +439,23 @@ impl Db {
     /// The budget is global, so a write that lands in a nearly empty segment may
     /// still be over the limit because other segments hold the data. Evicting
     /// only from the target segment would return OOM even though victims exist
-    /// elsewhere. This runs **before** the write lock is taken and uses
-    /// `try_write`, so it can never block against a held segment lock or
-    /// deadlock with another eviction.
-    fn evict_globally(&self, policy: EvictionPolicy, now_secs: u64, bytes: usize) -> usize {
+    /// elsewhere. It uses `try_write`, so it can never deadlock; callers that
+    /// already hold segment write locks must drain the returned acknowledgement
+    /// receivers after dropping them.
+    pub(super) fn evict_globally(
+        &self,
+        policy: EvictionPolicy,
+        now_secs: u64,
+        bytes: usize,
+    ) -> Vec<Receiver<()>> {
         if policy == EvictionPolicy::NoEviction
             || !self.budget.is_limited()
             || self.budget.deficit(bytes) == 0
         {
-            return 0;
+            return Vec::new();
         }
         if policy.is_volatile() && self.expires_count() == 0 {
-            return 0;
+            return Vec::new();
         }
         let n = self.segs.len();
         let start = (self
@@ -483,14 +488,11 @@ impl Db {
                 break;
             }
         }
-        for ack in acks {
-            wait_ack(Some(ack));
-        }
         if evicted > 0 {
             self.evicted_keys
                 .fetch_add(evicted as u64, Ordering::Relaxed);
         }
-        evicted
+        acks
     }
 
     /// Admission size for a write: the entry plus the slot growth the segment

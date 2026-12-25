@@ -3,6 +3,32 @@
 use super::super::*;
 
 impl Db {
+    /// Copy every shard while holding all segment read locks.
+    ///
+    /// This is the durable point-in-time snapshot used when no journal is
+    /// enabled: with `--appendonly no`, a shard-at-a-time copy could miss a
+    /// write that lands in an already-scanned slot. The copy happens under the
+    /// locks; the file is written afterwards.
+    pub fn snapshot_consistent(&self) -> Vec<(u64, ShardRecords)> {
+        let now = self.now_ms();
+        let wall_now = crate::persist::wall_now_ms_u64();
+        let guards: Vec<_> = self.segs.iter().map(|seg| seg.read()).collect();
+        guards
+            .iter()
+            .map(|guard| {
+                let mut records = Vec::with_capacity(guard.table.len());
+                for entry in guard.table.iter() {
+                    if entry.is_expired(now) {
+                        continue;
+                    }
+                    let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
+                    records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+                }
+                (guard.next_seq, records)
+            })
+            .collect()
+    }
+
     /// Copy one shard for a snapshot or a full synchronisation.
     ///
     /// `next_seq` is sampled before the scan: every mutation with a lower sequence is

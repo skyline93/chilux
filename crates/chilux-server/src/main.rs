@@ -51,6 +51,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if let Err(err) = cfg.net_config().validate() {
+        eprintln!("chilux: invalid network configuration: {err}");
+        return ExitCode::from(2);
+    }
+
     if cfg.healthcheck {
         let port = std::env::var("CHILUX_HEALTHCHECK_PORT")
             .ok()
@@ -89,7 +94,7 @@ fn main() -> ExitCode {
     // Runtime limits and authentication are shared by both data-plane modes.
     db.set_maxclients(cfg.maxclients);
     db.set_timeout_secs(cfg.timeout_secs);
-    db.set_client_output_buffer_limit(cfg.client_output_buffer_limit);
+    db.set_client_output_buffer_limit(cfg.effective_client_output_buffer_limit());
     db.set_bind(&cfg.bind);
     db.set_proto_max_bulk_len(cfg.proto_max_bulk_len);
     let requirepass = match cfg.resolved_requirepass() {

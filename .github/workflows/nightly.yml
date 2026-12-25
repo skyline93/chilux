@@ -96,6 +96,9 @@ jobs:
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           sleep 1
+          # A 5-minute window extrapolated to MiB/hour is dominated by
+          # allocator/page noise; 10 MiB/hour still catches a real leak while
+          # keeping the nightly signal usable. The long soak uses the default.
           python3 bench/soak.py --port 6390 --rss-pid "$pid" \
             --duration 300 --warmup 5 --max-slope 10 --output soak.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -120,7 +123,7 @@ jobs:
         run: cargo deny check
 
   bench:
-    name: benchmark check
+    name: benchmark check (needs a Linux baseline)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -131,6 +134,8 @@ jobs:
       # The baseline is machine-specific and only exists after someone runs
       # `cargo xtask bench-check --update` on a dedicated machine. Without it,
       # report that the gate was skipped instead of silently creating one.
+      # Commit bench/baseline-linux-x86_64.tsv from the same runner class to
+      # turn this into a real gate.
       - name: Quick benchmarks vs baseline
         run: |
           if [ -f bench/baseline-linux-x86_64.tsv ]; then

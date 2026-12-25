@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::dispatch::Db;
 use crate::sys;
@@ -101,7 +101,12 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::with_capacity(2048);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut served = 0usize;
     loop {
+        if served >= 100 || Instant::now() >= deadline {
+            return;
+        }
         // Read until the header terminator. Bytes after it stay buffered for
         // the next request on a keep-alive connection.
         let end = loop {
@@ -128,14 +133,20 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
         let mut parts = first_line.split(|b| *b == b' ').filter(|p| !p.is_empty());
         let method = parts.next().unwrap_or(&[]);
         let version = parts.nth(1).unwrap_or(&[]);
+        let read_method =
+            method.eq_ignore_ascii_case(b"GET") || method.eq_ignore_ascii_case(b"HEAD");
         let head = method.eq_ignore_ascii_case(b"HEAD");
-        let keep_alive = if contains_ci(&one, b"connection: close") {
-            false
-        } else if contains_ci(&one, b"connection: keep-alive") {
-            true
-        } else {
-            version.eq_ignore_ascii_case(b"HTTP/1.1")
-        };
+        // A body (or an unsupported method) would leave unparsed bytes for the
+        // next request; close instead of trying to skip it.
+        let keep_alive = read_method
+            && !contains_ci(&one, b"content-length:")
+            && if contains_ci(&one, b"connection: close") {
+                false
+            } else if contains_ci(&one, b"connection: keep-alive") {
+                true
+            } else {
+                version.eq_ignore_ascii_case(b"HTTP/1.1")
+            };
 
         let (status, body) = route(&one, db);
         let mut response = format!(
@@ -149,6 +160,7 @@ fn handle(stream: &mut std::net::TcpStream, db: &Db) {
             response.extend_from_slice(body.as_bytes());
         }
         let _ = stream.write_all(&response);
+        served += 1;
         if !keep_alive {
             return;
         }
@@ -170,18 +182,23 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn route(request: &[u8], db: &Db) -> (&'static str, String) {
     let mut parts = request.split(|b| *b == b' ').filter(|p| !p.is_empty());
-    let method = parts.next();
+    let method = parts.next().unwrap_or(&[]);
     let path = parts.next();
-    match (method, path) {
-        (Some(b"GET") | Some(b"HEAD"), Some(path)) if path.starts_with(b"/metrics") => {
-            ("200 OK", body(db))
-        }
-        (Some(b"GET") | Some(b"HEAD"), Some(b"/")) => (
+    if method.is_empty() || path.is_none() {
+        return ("400 Bad Request", "bad request\n".to_owned());
+    }
+    let read = method.eq_ignore_ascii_case(b"GET") || method.eq_ignore_ascii_case(b"HEAD");
+    if !read {
+        return ("405 Method Not Allowed", "method not allowed\n".to_owned());
+    }
+    match path {
+        Some(path) if path.starts_with(b"/metrics") => ("200 OK", body(db)),
+        Some(b"/") => (
             "200 OK",
             "chilux metrics endpoint\nuse GET /metrics\n".to_owned(),
         ),
-        (Some(_), Some(_)) => ("404 Not Found", "not found\n".to_owned()),
-        _ => ("400 Bad Request", "bad request\n".to_owned()),
+        Some(_) => ("404 Not Found", "not found\n".to_owned()),
+        None => ("400 Bad Request", "bad request\n".to_owned()),
     }
 }
 
@@ -394,6 +411,10 @@ mod tests {
         assert_eq!(status, "200 OK");
         let (status, _) = route(b"GET /nope HTTP/1.1\r\n\r\n", &db);
         assert_eq!(status, "404 Not Found");
+        let (status, _) = route(b"head /metrics HTTP/1.1\r\n\r\n", &db);
+        assert_eq!(status, "200 OK");
+        let (status, _) = route(b"POST /metrics HTTP/1.1\r\n\r\n", &db);
+        assert_eq!(status, "405 Method Not Allowed");
         let (status, _) = route(b"garbage", &db);
         assert_eq!(status, "400 Bad Request");
     }

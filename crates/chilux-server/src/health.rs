@@ -10,6 +10,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Probe `bind:port`; returns whether a RESP reply arrived.
+///
+/// Every address the name resolves to is tried with a short budget, so a
+/// `localhost` that resolves to `::1` first does not report a container
+/// unhealthy when the server listens on IPv4 only.
 pub fn run(bind: &str, port: u16) -> bool {
     let host = match bind {
         "0.0.0.0" | "*" => "127.0.0.1",
@@ -21,17 +25,28 @@ pub fn run(bind: &str, port: u16) -> bool {
     } else {
         host.to_owned()
     };
-    let Ok(mut addr) = format!("{host}:{port}").to_socket_addrs() else {
+    let Ok(addrs) = format!("{host}:{port}").to_socket_addrs() else {
         return false;
     };
-    let Some(addr) = addr.next() else {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if probe(addr, remaining.min(Duration::from_secs(1))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe(addr: std::net::SocketAddr, timeout: Duration) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
         return false;
     }

@@ -213,9 +213,17 @@ pub(crate) fn cmd_getex(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
         }
     }
 
-    match db.getex(key, change) {
-        Some(value) => w.bulk(&value),
-        None => w.null(),
+    if change.is_none() {
+        // A plain GETEX is a read; do not take the segment write lock.
+        match db.get(key) {
+            Some(value) => w.bulk(value.value()),
+            None => w.null(),
+        }
+    } else {
+        match db.getex(key, change) {
+            Some(value) => w.bulk(&value),
+            None => w.null(),
+        }
     }
 }
 
@@ -311,15 +319,10 @@ pub(crate) fn cmd_mset(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
             )
         })
         .collect();
-    if !db.mset_precheck(&pairs) {
-        return oom(w);
+    match db.mset(&pairs) {
+        Ok(()) => w.ok(),
+        Err(_) => oom(w),
     }
-    for (key, value) in pairs {
-        if db.set(key, value, 0).is_err() {
-            return oom(w);
-        }
-    }
-    w.ok();
 }
 
 pub(crate) fn cmd_incr(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, delta: i64) {

@@ -135,7 +135,7 @@ jobs:
       - name: Sign release artifacts (keyless)
         run: |
           set -euo pipefail
-          for file in dist/*.tar.gz; do
+          for file in dist/*.tar.gz dist/SHA256SUMS dist/*.spdx.json; do
             cosign sign-blob --yes \
               --output-signature "${file}.sig" \
               --output-certificate "${file}.pem" \
@@ -145,7 +145,10 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/*.spdx.json
 
       - name: Create GitHub release
         env:

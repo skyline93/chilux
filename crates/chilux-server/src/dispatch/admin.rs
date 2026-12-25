@@ -26,7 +26,9 @@ pub(super) fn cmd_auth(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut
 }
 
 pub(super) fn cmd_hello(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx) {
-    if db.requirepass_enabled() && !ctx.authenticated {
+    if db.requirepass_enabled()
+        && !(ctx.authenticated && ctx.auth_generation == db.credential_generation())
+    {
         // Only a HELLO that carries an AUTH *option* can authenticate the
         // connection; a value that happens to equal "auth" (for example a
         // SETNAME argument) does not count.
@@ -272,6 +274,7 @@ const COMMANDS: &[&str] = &[
     "save",
     "bgsave",
     "lastsave",
+    "slaveof",
 ];
 
 pub(super) fn cmd_command(cmd: &Command<'_>, w: &mut Writer<'_>) {
@@ -282,6 +285,41 @@ pub(super) fn cmd_command(cmd: &Command<'_>, w: &mut Writer<'_>) {
         Some(sub) if eq(sub, b"docs") => w.map(0),
         Some(_) => w.array(0),
     }
+}
+
+/// `(arity, first key, last key, step)` for the implemented commands.
+///
+/// Arity is `-N` for commands with at least N arguments. Keyless commands use
+/// `(0, 0, 0)` so clients never mistake an option for a key.
+fn command_spec(name: &str) -> Option<(i64, i64, i64, i64)> {
+    let spec = match name {
+        // Keyless.
+        "ping" => (-1, 0, 0, 0),
+        "echo" => (2, 0, 0, 0),
+        "quit" => (1, 0, 0, 0),
+        "time" => (1, 0, 0, 0),
+        "auth" => (-2, 0, 0, 0),
+        "hello" => (-1, 0, 0, 0),
+        "select" => (2, 0, 0, 0),
+        "flushdb" | "flushall" => (-1, 0, 0, 0),
+        "command" | "config" | "client" | "slowlog" | "info" | "debug" => (-1, 0, 0, 0),
+        "dbsize" | "save" | "bgsave" | "lastsave" | "randomkey" | "reset" => (1, 0, 0, 0),
+        "keys" | "scan" => (-1, 0, 0, 0),
+        "psync" | "replicaof" | "slaveof" => (3, 0, 0, 0),
+        "replconf" => (-1, 0, 0, 0),
+        // One key.
+        "get" | "getdel" | "strlen" | "incr" | "decr" | "ttl" | "pttl" | "persist" | "type" => {
+            (2, 1, 1, 1)
+        }
+        "setnx" | "getset" | "append" | "incrby" | "decrby" | "rename" | "renamenx" => (3, 1, 1, 1),
+        "setex" | "psetex" => (4, 1, 1, 1),
+        "set" | "getex" | "expire" | "pexpire" | "expireat" | "pexpireat" => (-3, 1, 1, 1),
+        // Multiple keys.
+        "del" | "unlink" | "exists" | "mget" => (-2, 1, -1, 1),
+        "mset" => (-3, 1, -1, 2),
+        _ => return None,
+    };
+    Some(spec)
 }
 
 /// Minimal `COMMAND INFO`: name, arity and key positions for implemented
@@ -298,13 +336,17 @@ fn cmd_command_info(cmd: &Command<'_>, w: &mut Writer<'_>) {
             .find(|candidate| eq(name, candidate.as_bytes()));
         match known {
             Some(canonical) => {
+                let Some((arity, first, last, step)) = command_spec(canonical) else {
+                    w.null();
+                    continue;
+                };
                 w.array(6);
                 w.bulk(canonical.as_bytes());
-                w.integer(-1); // variadic arity
+                w.integer(arity);
                 w.array(0); // flags
-                w.integer(1); // first key
-                w.integer(1); // last key
-                w.integer(1); // step
+                w.integer(first);
+                w.integer(last);
+                w.integer(step);
             }
             None => w.null(),
         }
@@ -439,6 +481,20 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
         if cmd.len() < 4 || (cmd.len() - 2) % 2 != 0 {
             return arity(w, "config|set");
         }
+
+        enum Action {
+            Memory(usize),
+            Policy(EvictionPolicy),
+            SlowlogThreshold(i64),
+            SlowlogMax(usize),
+            Maxclients(usize),
+            Timeout(u64),
+            Requirepass(Vec<u8>),
+        }
+
+        // Validate every pair first: a rejected command must not leave half of
+        // its changes live (in particular not rotate requirepass and then fail).
+        let mut actions = Vec::with_capacity((cmd.len() - 2) / 2);
         let mut i = 2;
         while i < cmd.len() {
             let name = cmd.get(i).expect("index in range");
@@ -447,7 +503,7 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 let Some(limit) = parse_memory(value) else {
                     return invalid_config(w, "maxmemory", value);
                 };
-                db.set_memory_limit(limit);
+                actions.push(Action::Memory(limit));
             } else if eq(name, b"maxmemory-policy") {
                 let Ok(policy) = std::str::from_utf8(value)
                     .map_err(|_| ())
@@ -455,12 +511,12 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 else {
                     return invalid_config(w, "maxmemory-policy", value);
                 };
-                db.set_policy(policy);
+                actions.push(Action::Policy(policy));
             } else if eq(name, b"slowlog-log-slower-than") {
                 let Some(value) = parse_int(value) else {
                     return not_an_integer(w);
                 };
-                db.set_slowlog_threshold(value);
+                actions.push(Action::SlowlogThreshold(value));
             } else if eq(name, b"slowlog-max-len") {
                 let Some(value) = parse_int(value) else {
                     return not_an_integer(w);
@@ -468,7 +524,7 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 if value < 0 {
                     return invalid_config(w, "slowlog-max-len", value.to_string().as_bytes());
                 }
-                db.set_slowlog_max_len(value as usize);
+                actions.push(Action::SlowlogMax(value as usize));
             } else if eq(name, b"maxclients") {
                 let Some(value) = parse_int(value) else {
                     return not_an_integer(w);
@@ -476,7 +532,7 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 if value < 1 {
                     return invalid_config(w, "maxclients", value.to_string().as_bytes());
                 }
-                db.set_maxclients(value as usize);
+                actions.push(Action::Maxclients(value as usize));
             } else if eq(name, b"timeout") {
                 let Some(value) = parse_int(value) else {
                     return not_an_integer(w);
@@ -484,14 +540,9 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 if value < 0 {
                     return invalid_config(w, "timeout", value.to_string().as_bytes());
                 }
-                db.set_timeout_secs(value as u64);
+                actions.push(Action::Timeout(value as u64));
             } else if eq(name, b"requirepass") {
-                db.set_requirepass(value);
-                // The client that just chose the password is trusted for this
-                // connection; every other session authenticated with the old
-                // password is invalidated by the generation bump.
-                ctx.authenticated = true;
-                ctx.auth_generation = db.credential_generation();
+                actions.push(Action::Requirepass(value.to_vec()));
             } else if eq(name, b"appendonly")
                 || eq(name, b"appendfsync")
                 || eq(name, b"appendfilename")
@@ -521,6 +572,25 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 return w.error(&msg);
             }
             i += 2;
+        }
+
+        for action in actions {
+            match action {
+                Action::Memory(limit) => db.set_memory_limit(limit),
+                Action::Policy(policy) => db.set_policy(policy),
+                Action::SlowlogThreshold(value) => db.set_slowlog_threshold(value),
+                Action::SlowlogMax(value) => db.set_slowlog_max_len(value),
+                Action::Maxclients(value) => db.set_maxclients(value),
+                Action::Timeout(value) => db.set_timeout_secs(value),
+                Action::Requirepass(password) => {
+                    db.set_requirepass(&password);
+                    // The client that just chose the password is trusted for
+                    // this connection; the generation bump invalidates every
+                    // session authenticated with the old password.
+                    ctx.authenticated = true;
+                    ctx.auth_generation = db.credential_generation();
+                }
+            }
         }
         return w.ok();
     }
@@ -583,9 +653,16 @@ pub(super) fn config_value(db: &Db, name: &str) -> Option<String> {
         "dbfilename" => db
             .persistence()
             .map_or_else(|| "dump.rdb".to_owned(), |p| p.cfg.dbfilename.clone()),
-        "requirepass" => db.requirepass_value().map_or_else(String::new, |password| {
-            String::from_utf8_lossy(&password).into_owned()
-        }),
+        // Never echo the credential into a reply that can reach logs, APM
+        // traces or `CONFIG GET *`. A fixed marker distinguishes
+        // "configured" from "disabled" without exposing the password.
+        "requirepass" => {
+            if db.requirepass_enabled() {
+                "******".to_owned()
+            } else {
+                String::new()
+            }
+        }
         "proto-max-bulk-len" => db.proto_max_bulk_len().to_string(),
         "maxclients" => db.maxclients().to_string(),
         "client-output-buffer-limit" => db.client_output_buffer_limit().to_string(),

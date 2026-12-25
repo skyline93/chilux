@@ -153,16 +153,15 @@ impl Table {
             return Ok(old);
         }
 
-        // A rejected insert must not allocate (and permanently account) a new
-        // slot array: check the entry and its projected growth first.
+        // Reserve the entry and its projected slot growth in one admission
+        // decision. A rejected insert therefore allocates nothing, and a
+        // concurrent segment cannot push the total past the limit between a
+        // check and the growth.
         let growth = self.slot_growth_for_insert();
-        if !self.budget.would_fit(new_size.saturating_add(growth)) {
+        if !self.budget.try_reserve_with_overhead(new_size, growth) {
             return Err(entry);
         }
-        if !self.budget.try_reserve(new_size) {
-            return Err(entry);
-        }
-        self.grow_if_needed();
+        self.grow_slots();
         let expires = entry.header().has_expire();
 
         let mask = self.slots.len() - 1;
@@ -257,16 +256,22 @@ impl Table {
     /// segment could evict only the entry's bytes and then fail on the slot
     /// allocation.
     pub fn slot_growth_for_insert(&self) -> usize {
-        let cap = self.slots.len();
+        self.slot_growth_for_inserts(1)
+    }
+
+    /// Bytes the slot array will allocate if `additional` new keys are added
+    /// in one batch. The current array is taken into account, so a batch that
+    /// only needs the initial allocation is charged once.
+    pub fn slot_growth_for_inserts(&self, additional: usize) -> usize {
         let slot = core::mem::size_of::<Slot>();
-        if cap == 0 {
-            return INITIAL_CAPACITY * slot;
+        let needed = self.len.saturating_add(additional);
+        let mut final_cap = INITIAL_CAPACITY;
+        while needed * LOAD_DEN > final_cap * LOAD_NUM {
+            final_cap *= 2;
         }
-        if (self.len + 1) * LOAD_DEN > cap * LOAD_NUM {
-            cap * slot
-        } else {
-            0
-        }
+        final_cap
+            .saturating_sub(self.slots.len())
+            .saturating_mul(slot)
     }
 
     /// Get the entry at a slot index. Used by SCAN / sampling.
@@ -431,14 +436,20 @@ impl Table {
     }
 
     /// Remove all entries (FLUSHDB), keeping the slot array.
+    ///
+    /// Only this table's entry bytes are released: the budget is shared by all
+    /// segments, so releasing `budget.used()` would subtract other segments'
+    /// live data.
     pub fn clear(&mut self) {
-        let used = self.budget.used();
+        let mut released = 0usize;
         for slot in &mut self.slots {
-            slot.entry = None;
+            if let Some(entry) = slot.entry.take() {
+                released = released.saturating_add(entry.total_len());
+            }
         }
         self.len = 0;
         self.volatile_len = 0;
-        self.budget.release(used);
+        self.budget.release(released);
     }
 
     /// Prefetch the starting probe slot for `hash`.
@@ -506,12 +517,10 @@ impl Table {
     }
 
     /// Grow: double the size, then rehash every entry into the new slot array.
-    fn grow_if_needed(&mut self) {
+    fn grow_slots(&mut self) {
         let cap = self.slots.len();
         if cap == 0 {
             self.slots = vec_slots(INITIAL_CAPACITY);
-            self.budget
-                .add_overhead(self.slots.capacity() * core::mem::size_of::<Slot>());
             return;
         }
         // (len + 1) / cap > LOAD_NUM / LOAD_DEN
@@ -520,7 +529,6 @@ impl Table {
         }
 
         let new_cap = cap * 2;
-        let old_bytes = self.slots.capacity() * core::mem::size_of::<Slot>();
         let mut fresh = vec_slots(new_cap);
         let mask = new_cap - 1;
         for mut slot in core::mem::take(&mut self.slots) {
@@ -535,9 +543,7 @@ impl Table {
                 };
             }
         }
-        let new_bytes = fresh.capacity() * core::mem::size_of::<Slot>();
         self.slots = fresh;
-        self.budget.add_overhead(new_bytes - old_bytes);
     }
 
     /// Backward shift after deletion: move later entries on the probe chain

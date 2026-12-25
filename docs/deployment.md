@@ -17,7 +17,8 @@ compiled dependency layer. It runs as UID/GID `65532`, has OCI labels, and ships
 sends `PING` and accepts any RESP reply (including `NOAUTH`), so a dead event loop fails
 the probe. The scratch image has no shell, so no external client is needed. The working
 directory is `/data`, owned by the runtime user, so persistence flags can write there.
-The toolchain comes from `rust-toolchain.toml`; the base image does not pin it separately.
+The toolchain comes from `rust-toolchain.toml`; the base image is pinned by digest so the
+compiler and Alpine base cannot change underneath a release.
 If the container is started on a non-default port, also set
 `CHILUX_HEALTHCHECK_PORT` for the probe.
 

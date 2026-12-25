@@ -232,16 +232,20 @@ impl Config {
     /// The read buffer must be able to hold one complete bulk string, otherwise a
     /// legal large `SET` would be rejected below the value reported by
     /// `CONFIG GET proto-max-bulk-len`.
-    pub fn net_config(&self) -> chilux_net::NetConfig {
-        let defaults = chilux_net::NetConfig::default();
-        // A hard limit below the high-water mark would close connections
-        // before backpressure can engage; clamp it instead.
-        let write_buf_max = if self.client_output_buffer_limit == 0 {
+    /// The output limit actually enforced, after clamping above the
+    /// high-water mark. `CONFIG GET` reports this value, not the raw flag.
+    pub fn effective_client_output_buffer_limit(&self) -> usize {
+        if self.client_output_buffer_limit == 0 {
             0
         } else {
             self.client_output_buffer_limit
-                .max(defaults.write_high_water)
-        };
+                .max(chilux_net::NetConfig::default().write_high_water)
+        }
+    }
+
+    pub fn net_config(&self) -> chilux_net::NetConfig {
+        let defaults = chilux_net::NetConfig::default();
+        let write_buf_max = self.effective_client_output_buffer_limit();
         chilux_net::NetConfig {
             read_buf_max: self
                 .proto_max_bulk_len
@@ -266,6 +270,13 @@ impl Config {
             })?;
             while data.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
                 data.pop();
+            }
+            if data.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    flag: "--requirepass-file".to_owned(),
+                    value: path.clone(),
+                    reason: "the password file is empty; use an empty --requirepass to disable authentication",
+                });
             }
             return Ok(data);
         }

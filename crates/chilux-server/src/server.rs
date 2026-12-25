@@ -216,7 +216,7 @@ impl Server {
             self.db.expire_tick();
 
             let mut timeout = self.db.expire_poll_timeout();
-            if self.idle_limit().is_some() && !self.clients.is_empty() {
+            if self.idle_limit().is_some() && self.clients.iter().any(Option::is_some) {
                 // Sweep idle clients about once a second.
                 let tick = Duration::from_secs(1);
                 timeout = Some(timeout.map_or(tick, |t| t.min(tick)));

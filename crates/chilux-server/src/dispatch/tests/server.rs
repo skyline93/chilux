@@ -62,7 +62,7 @@ fn client_and_config() {
         s(&cmd(&mut db, &mut ctx, "CONFIG SET maxmemory 0")),
         "+OK\r\n"
     );
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "COMMAND COUNT")), ":55\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "COMMAND COUNT")), ":56\r\n");
 }
 
 #[test]
@@ -401,6 +401,11 @@ fn requirepass_rotation_invalidates_old_sessions() {
     );
     assert_eq!(s(&cmd(&mut db, &mut ctx, "AUTH second")), "+OK\r\n");
     assert_eq!(s(&cmd(&mut db, &mut ctx, "GET missing")), "$-1\r\n");
+    // The configured password is never echoed back.
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "CONFIG GET requirepass")),
+        "*2\r\n$11\r\nrequirepass\r\n$6\r\n******\r\n"
+    );
 }
 
 #[test]
@@ -435,4 +440,30 @@ fn command_info_describes_known_commands() {
     let reply = s(&cmd(&mut db, &mut ctx, "COMMAND INFO get nosuch"));
     assert!(reply.starts_with("*2\r\n*6\r\n$3\r\nget\r\n"), "{reply:?}");
     assert!(reply.contains("$-1\r\n"), "unknown command should be nil");
+}
+
+#[test]
+fn config_set_is_all_or_nothing() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    let before = db.memory_limit();
+    let reply = s(&cmd(
+        &mut db,
+        &mut ctx,
+        "CONFIG SET maxmemory 100mb maxclients -1",
+    ));
+    assert!(reply.starts_with("-ERR"), "{reply:?}");
+    assert_eq!(db.memory_limit(), before);
+    assert_eq!(db.maxclients(), 10_000);
+}
+
+#[test]
+fn reset_discards_authentication() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    db.set_requirepass(b"pw");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "AUTH pw")), "+OK\r\n");
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "RESET")), "+RESET\r\n");
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "GET missing")),
+        "-NOAUTH Authentication required.\r\n"
+    );
 }

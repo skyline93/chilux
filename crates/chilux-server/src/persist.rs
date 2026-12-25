@@ -866,8 +866,20 @@ pub fn write_snapshot(db: &Db, cfg: &PersistConfig) -> io::Result<u64> {
         out.write_all(&(shards as u32).to_le_bytes())?;
         out.write_all(&now.to_le_bytes())?;
 
+        // Without a journal the snapshot is the only durability, so it must be
+        // a real point in time: copy every shard under all read locks. With
+        // journaling enabled the sequence watermark lets replicas catch up and
+        // the shard-at-a-time copy stays cheap.
+        let mut consistent = if db.logging_enabled() {
+            None
+        } else {
+            Some(db.snapshot_consistent().into_iter())
+        };
         for shard in 0..shards {
-            let (next_seq, records) = db.snapshot_shard(shard);
+            let (next_seq, records) = consistent
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| db.snapshot_shard(shard));
             let section = SnapshotSection {
                 shard: shard as u32,
                 next_seq,

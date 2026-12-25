@@ -176,6 +176,28 @@ struct Client {
     replica: Option<Arc<ReplicaSink>>,
 }
 
+impl Client {
+    /// Bytes queued plus the part of an in-flight send the kernel has not
+    /// accepted yet. `Conn::backlog` drops to zero when a send is submitted, so
+    /// it alone would let a slow consumer hold about twice the limit.
+    fn pending_output(&self) -> usize {
+        let in_flight = if self.send_inflight {
+            self.out.len().saturating_sub(self.send_off)
+        } else {
+            0
+        };
+        self.conn.backlog().saturating_add(in_flight)
+    }
+
+    fn over_high_water(&self, high: usize) -> bool {
+        self.pending_output() >= high
+    }
+
+    fn over_output_limit(&self, limit: usize) -> bool {
+        limit != 0 && self.pending_output() >= limit
+    }
+}
+
 /// Data-plane event loop. In single-threaded mode it accepts itself; in shared mode it takes connections from the inbox.
 pub struct Server {
     ring: Ring,
@@ -508,7 +530,8 @@ impl Server {
         let Some(client) = self.clients.get(idx).and_then(Option::as_ref) else {
             return;
         };
-        if client.recv_armed || client.closing || client.conn.over_high_water() {
+        if client.recv_armed || client.closing || client.over_high_water(self.net.write_high_water)
+        {
             return;
         }
         let fd = client.fd;
@@ -625,7 +648,7 @@ impl Server {
             client.ctx.wbuf_len = client.conn.output_len();
             client.ctx.wbuf_cap = client.conn.output_capacity();
             (
-                ok && !client.conn.over_output_limit(),
+                ok && !client.over_output_limit(self.net.write_buf_max),
                 client.ctx.psync.take(),
             )
         };
@@ -843,8 +866,9 @@ impl Server {
         }
     }
 
-    /// Graceful shutdown: stop reading, give queued sends up to two seconds to
-    /// complete, then close every connection.
+    /// Graceful shutdown: stop reading, give queued sends about two seconds to
+    /// complete (plus at most one pending timer tick), then close every
+    /// connection.
     fn shutdown_drain(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -884,8 +908,10 @@ impl Server {
         // than freeing memory the ring may still reference.
         for client in self.clients.iter_mut().flatten() {
             if client.send_inflight {
+                // Keep the allocation itself: `into_boxed_slice` may shrink
+                // and reallocate, freeing the buffer the pending SQE points at.
                 let pending = std::mem::take(&mut client.out);
-                let _ = Box::leak(pending.into_boxed_slice());
+                std::mem::forget(pending);
             }
         }
         for idx in 0..self.clients.len() {
