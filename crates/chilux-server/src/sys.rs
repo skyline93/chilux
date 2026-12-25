@@ -2,7 +2,8 @@
 //!
 //! macOS has no hard CPU affinity; the data-plane threads are nudged towards
 //! performance cores with a QoS class instead. Linux pins each thread to one
-//! CPU directly.
+//! CPU from the set allowed by the kernel (respecting cgroups/`taskset`);
+//! `CHILUX_NO_AFFINITY=1` disables the pin.
 
 /// Apply a scheduling hint to the current thread.
 ///
@@ -23,18 +24,43 @@ pub fn tune_current_thread(index: u16) {
 
     #[cfg(target_os = "linux")]
     {
-        let cpu = usize::from(index);
-        if cpu < 64 {
-            let mask: u64 = 1u64 << cpu;
-            // SAFETY: pid 0 means the current thread; the mask is passed as an
-            // 8-byte value and the kernel reads exactly that many bits.
-            unsafe {
-                libc::sched_setaffinity(
-                    0,
-                    std::mem::size_of::<u64>(),
-                    std::ptr::from_ref(&mask).cast(),
-                );
-            }
+        if std::env::var_os("CHILUX_NO_AFFINITY").is_some() {
+            return;
+        }
+        // The allowed set is read from the kernel, so a container's cgroup CPU
+        // mask is respected and CPUs numbered above 63 work. `cpu_set_t` has
+        // private fields in libc, so a plain bitmap of the same shape is used.
+        const WORDS: usize = 16; // 1024 CPUs, matching CPU_SETSIZE
+        let mut allowed = [0u64; WORDS];
+        // SAFETY: pid 0 means the current thread; the buffer is `WORDS * 8`
+        // bytes, the size of a libc `cpu_set_t` on Linux.
+        let rc = unsafe {
+            libc::sched_getaffinity(
+                0,
+                std::mem::size_of_val(&allowed),
+                allowed.as_mut_ptr().cast(),
+            )
+        };
+        if rc != 0 {
+            eprintln!("chilux: sched_getaffinity failed; leaving worker {index} unpinned");
+            return;
+        }
+        let cpus: Vec<usize> = (0..WORDS * 64)
+            .filter(|cpu| allowed[cpu / 64] & (1u64 << (cpu % 64)) != 0)
+            .collect();
+        if cpus.is_empty() {
+            return;
+        }
+        let cpu = cpus[usize::from(index) % cpus.len()];
+        let mut mask = [0u64; WORDS];
+        mask[cpu / 64] |= 1u64 << (cpu % 64);
+        // SAFETY: pid 0 means the current thread and the mask buffer has the
+        // same size as the read set.
+        let rc = unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr().cast())
+        };
+        if rc != 0 {
+            eprintln!("chilux: sched_setaffinity to CPU {cpu} failed for worker {index}");
         }
     }
 
@@ -78,9 +104,11 @@ pub fn cpu_times() -> (f64, f64) {
 
 /// Resident set size of the process in bytes.
 ///
-/// Linux reports the current RSS from `/proc/self/statm`. macOS has no equally
-/// cheap current-RSS source in libc, so the peak RSS from `getrusage` is
-/// reported instead; it is an upper bound, not an instantaneous value.
+/// Linux reads the current RSS from `/proc/self/statm`; macOS asks the kernel
+/// through `task_info(MACH_TASK_BASIC_INFO)`. Both are instantaneous values, so
+/// `used_memory_rss` and `mem_fragmentation_ratio` mean the same thing on each
+/// platform. If the Mach call fails, the peak RSS from `getrusage` is used as a
+/// fallback (an upper bound, not an instantaneous value).
 pub fn resident_memory() -> usize {
     #[cfg(target_os = "linux")]
     {
@@ -102,6 +130,27 @@ pub fn resident_memory() -> usize {
 
     #[cfg(target_os = "macos")]
     {
+        let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info_data_t>::uninit();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: the buffer is sized for MACH_TASK_BASIC_INFO and the kernel
+        // initializes `count` natural_t words on success. `mach_task_self` is
+        // deprecated in libc in favour of the `mach2` crate, which is a larger
+        // dependency than this one call warrants.
+        #[allow(deprecated)]
+        let rc = unsafe {
+            libc::task_info(
+                libc::mach_task_self(),
+                libc::MACH_TASK_BASIC_INFO,
+                info.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: initialized above.
+            let info = unsafe { info.assume_init() };
+            return info.resident_size as usize;
+        }
+
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
         // SAFETY: `getrusage` initializes the structure on success.
         let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };

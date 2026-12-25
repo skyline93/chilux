@@ -64,14 +64,18 @@ pub struct NetConfig {
     /// Initial per-connection read buffer, in bytes.
     pub read_buf: usize,
     /// Per-connection read buffer limit; exceeding it while the data is still
-    /// incomplete means an oversized command or an attack. Defaults to 16 MiB
-    /// (grown on demand).
+    /// incomplete means an oversized command or an attack. The server derives
+    /// this from `--proto-max-bulk-len` (so a legal large bulk fits); the bare
+    /// `NetConfig::default()` is 16 MiB.
     pub read_buf_max: usize,
     /// Initial per-connection write buffer, in bytes.
     pub write_buf: usize,
     /// Write buffer high-water mark; past it, reading from that connection is
     /// paused (backpressure).
     pub write_high_water: usize,
+    /// Hard limit on pending output; past it the connection is closed after the
+    /// buffer is flushed. `0` disables the limit.
+    pub write_buf_max: usize,
     /// Whether to enable `TCP_NODELAY`. It must be on, otherwise Nagle delays
     /// small packets into the 40 ms range.
     pub tcp_nodelay: bool,
@@ -95,6 +99,7 @@ impl Default for NetConfig {
             read_buf_max: 16 * 1024 * 1024,
             write_buf: 4 * 1024,
             write_high_water: 256 * 1024,
+            write_buf_max: 64 * 1024 * 1024,
             tcp_nodelay: true,
             backlog: 511,
             spin_before_block_us: 100,
@@ -113,6 +118,11 @@ impl NetConfig {
         if self.write_buf == 0 || self.write_buf > self.write_high_water {
             return Err(ConfigError::Invalid(
                 "write_buf must be > 0 and <= write_high_water",
+            ));
+        }
+        if self.write_buf_max != 0 && self.write_buf_max < self.write_high_water {
+            return Err(ConfigError::Invalid(
+                "write_buf_max must be 0 or >= write_high_water",
             ));
         }
         if self.backlog <= 0 {

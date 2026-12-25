@@ -5,8 +5,9 @@
 //! queue; the oldest entry is dropped after `slowlog-max-len` records.
 //!
 //! Recording happens on the connection thread after the command finished.
-//! The lock protecting the queue is only taken for slow commands, so the
-//! fast path pays one atomic load plus one clock reading per command.
+//! The lock protecting the queue is only taken for slow commands. Timing costs
+//! one clock reading per batch plus one per command (not two per command), so a
+//! command below the threshold pays a single timestamp read.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;

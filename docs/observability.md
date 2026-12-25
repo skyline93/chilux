@@ -11,14 +11,19 @@ passing section names (or `all`, `default`, `everything`) selects sections.
 | Section | Highlights |
 |---|---|
 | `Server` | `redis_version:7.2.0` (compatibility identifier), `chilux_version`, `redis_mode`, `os`, `arch_bits`, `multiplexing_api` (event-loop backend), `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`, `io_threads_active` |
-| `Clients` | `connected_clients`, `blocked_clients` |
-| `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_dataset`, `allocator_*`, `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator` |
+| `Clients` | `connected_clients`, `maxclients`, `blocked_clients` |
+| `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_overhead` (slot and timing-wheel storage), `used_memory_dataset` (live entries), `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator`. `used_memory_rss` is the current RSS on both Linux and macOS. |
 | `Persistence` | `aof_enabled`, `aof_fsync_policy`, `aof_current_size`, `aof_total_fsyncs`, `aof_last_write_status`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_saves`, `rdb_bgsave_in_progress` |
-| `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `total_net_input_bytes`, `total_net_output_bytes`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_reads_processed`, `total_writes_processed` |
+| `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `instantaneous_input_kbps`, `instantaneous_output_kbps`, `total_net_input_bytes`, `total_net_output_bytes`, `rejected_connections`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_error_replies`, `total_reads_processed`, `total_writes_processed` |
 | `Replication` | `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, `repl_backlog_*` on a master; `master_host`, `master_port`, `master_link_status`, `slave_repl_offset` on a replica |
 | `CPU` | `used_cpu_sys`, `used_cpu_user` in seconds |
 | `Cluster` | `cluster_enabled:0` |
 | `Keyspace` | `db0:keys=<n>,expires=<n>,avg_ttl=0` (omitted when the database is empty) |
+
+`CLIENT INFO` reports the connection's real descriptor, read-buffer length and capacity
+(`qbuf`, `qbuf-free`, `rbs`), pending output length and capacity (`obl`, `omem`), `tot-mem`,
+and the connection's `age`/`idle` seconds. `COMMAND COUNT` reports the number of implemented
+commands.
 
 `redis_version` is reported as a compatibility identifier so that tools such as
 `redis_exporter` and client libraries that gate features on version parsing accept chilux.
@@ -54,7 +59,9 @@ SLOWLOG RESET         # clear the log
 ```
 
 The timing hook is only active when the threshold is non-negative. When timing is enabled
-it reads the clock once before and once after each command in the batch.
+it reads the clock once before a batch and once after each command, so each interval is
+that command's execution time (plus nanoseconds of loop overhead) and the clock is read
+N+1 times per batch of N commands instead of twice per command.
 
 ## Prometheus endpoint
 
@@ -66,7 +73,9 @@ curl -s http://127.0.0.1:9100/metrics
 ```
 
 Only `GET /metrics` returns metrics (`200 OK`, `text/plain; version=0.0.4`); other paths
-return `404`.
+return `404`. `HEAD` is supported, HTTP/1.1 connections default to keep-alive, and each
+scraper is served on its own worker thread (up to 16 concurrently; beyond that the endpoint
+answers `503`). A slow scraper therefore cannot delay the others.
 
 ### Exposed metrics
 

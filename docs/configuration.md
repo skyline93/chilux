@@ -21,6 +21,32 @@ forms are accepted. Run `chilux --help` to print the flags for the installed ver
 | `--maxmemory SIZE` | `0` (unlimited) | Memory limit. Accepts a byte count or a `k`, `m`, `g` suffix (powers of 1024), case-insensitive; `kb`/`mb`/`gb` are also accepted. |
 | `--maxmemory-policy NAME` | `noeviction` | Behavior when the limit is reached. See [Eviction policies](#eviction-policies). |
 
+`--maxmemory` is a **global** budget shared by every storage segment. It counts
+entry allocations (header + key + value) and the slot arrays and timing-wheel
+storage, so the reported `used_memory` and the enforced limit agree. If a write
+lands in a segment that has nothing to evict, victims are taken from other
+segments. The minimum working set is therefore a little above the overhead of
+one initial slot array and timing wheel (tens of KiB).
+
+### Connections
+
+| Flag | Default | Description |
+|---|---|---|
+| `--maxclients N` | `10000` | Maximum simultaneous client connections. Connections above the limit are closed immediately and counted in `rejected_connections`. |
+| `--timeout SECONDS` | `0` | Disconnect a client that performs no I/O for this many seconds. `0` disables the timeout. |
+| `--client-output-buffer-limit SIZE` | `64mb` | Hard limit on a client's **pending** replies. Past the high-water mark (256 KiB) the server stops reading that connection; at the hard limit it flushes and closes it. Values below the high-water mark are clamped to it; `0` disables the hard limit. |
+| `--proto-max-bulk-len SIZE` | `512mb` | Largest accepted bulk string (1mb to 512mb). The read buffer is sized to hold one such bulk, so a legal large `SET` is not rejected at the previous 16 MiB ceiling. |
+
+### Authentication
+
+| Flag | Default | Description |
+|---|---|---|
+| `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` from new connections. Visible in the process list; prefer `--requirepass-file` or `CHILUX_REQUIREPASS`. Without a password, `AUTH` returns the Redis "no password is set" error. `CONFIG SET requirepass` changes it at runtime and invalidates sessions authenticated with the old password; an empty value disables authentication. `CONFIG GET requirepass` reports `******` while a password is set (the value is never echoed). |
+| `--requirepass-file PATH` | none | Read the password from a file (one trailing newline is ignored). Takes precedence over `CHILUX_REQUIREPASS` and `--requirepass`. |
+
+The password source precedence is `--requirepass-file`, then the
+`CHILUX_REQUIREPASS` environment variable, then `--requirepass`.
+
 ### Persistence and replication
 
 | Flag | Default | Description |
@@ -45,6 +71,8 @@ forms are accepted. Run `chilux --help` to print the flags for the installed ver
 
 | Flag | Description |
 |---|---|
+| `--healthcheck` | Connect to the local port, send `PING` and exit non-zero unless a RESP reply arrives. Used as the container health check; `CHILUX_HEALTHCHECK_PORT`/`CHILUX_HEALTHCHECK_BIND` override the probe target. |
+| `--enable-debug-command` | Allow blocking `DEBUG` subcommands such as `DEBUG SLEEP`. Off by default; `DEBUG SLEEP 0` is always accepted. |
 | `-h`, `--help` | Print the help text and exit. |
 | `-V`, `--version` | Print the version and exit. |
 
@@ -59,7 +87,7 @@ forms are accepted. Run `chilux --help` to print the flags for the installed ver
 | `volatile-random` | Keys with a TTL | Random sample |
 | `volatile-ttl` | Keys with a TTL | Earliest expiry |
 
-`maxmemory` and `maxmemory-policy` can also be changed at runtime with `CONFIG SET`.
+`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than` and `slowlog-max-len` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
 
 ## Runtime environment variables
 
@@ -72,5 +100,8 @@ production.
 | `CHILUX_POLL_US=US` | Forces a timed poll with the given timeout (microseconds) instead of the default polling behavior. Used to quantify poll wake-up cost. |
 | `CHILUX_SPIN_ROUNDS=N` | Number of extra zero-timeout poll rounds after a batch of events before sleeping. Default `0`. |
 | `CHILUX_KQ_STATS=1` | Prints kqueue wake-up counters at shutdown on macOS. |
+| `CHILUX_NO_AFFINITY=1` | Do not pin worker threads on Linux. By default each worker is pinned to one CPU from the set allowed by the kernel (cgroup/`taskset` aware). |
+| `CHILUX_REQUIREPASS=PASSWORD` | Authentication password when `--requirepass`/`--requirepass-file` are not given. |
+| `CHILUX_HEALTHCHECK_PORT=PORT` / `CHILUX_HEALTHCHECK_BIND=ADDR` | Target of the `--healthcheck` probe. |
 
 `CHILUX_DIFF_TRACE=1` enables command tracing for the `chilux-diff` compatibility tool.

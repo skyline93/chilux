@@ -18,6 +18,7 @@ pub struct Conn {
     wpos: usize,
     max_read: usize,
     high_water: usize,
+    write_max: usize,
 }
 
 impl Conn {
@@ -30,6 +31,7 @@ impl Conn {
             wpos: 0,
             max_read: cfg.read_buf_max,
             high_water: cfg.write_high_water,
+            write_max: cfg.write_buf_max,
         }
     }
 
@@ -148,6 +150,32 @@ impl Conn {
         self.backlog() >= self.high_water
     }
 
+    /// Whether pending output has reached the hard limit; the caller should
+    /// finish flushing and close the connection.
+    pub fn over_output_limit(&self) -> bool {
+        self.write_max != 0 && self.backlog() >= self.write_max
+    }
+
+    /// Bytes currently in the write buffer (sent and unsent).
+    pub fn output_len(&self) -> usize {
+        self.wbuf.len()
+    }
+
+    /// Write-buffer capacity, reported by `CLIENT INFO` as `omem`.
+    pub fn output_capacity(&self) -> usize {
+        self.wbuf.capacity()
+    }
+
+    /// Read-buffer length, reported by `CLIENT INFO` as `qbuf`.
+    pub fn read_len(&self) -> usize {
+        self.rbuf.len()
+    }
+
+    /// Read-buffer capacity, reported by `CLIENT INFO` as `rbs`.
+    pub fn read_capacity(&self) -> usize {
+        self.rbuf.capacity()
+    }
+
     /// Hand the pending bytes to the caller as a whole (for completed I/O),
     /// returning the byte count.
     ///
@@ -208,6 +236,7 @@ mod tests {
             read_buf_max: 64,
             write_buf: 8,
             write_high_water: 64,
+            write_buf_max: 128,
             ..NetConfig::default()
         })
     }
@@ -246,6 +275,26 @@ mod tests {
         assert_eq!(c.read_buf().len(), 64);
         assert!(c.read_is_full());
         assert!(c.append_read(&[3u8]).is_err());
+    }
+
+    #[test]
+    fn output_limit_reports_and_backpressure_uses_the_high_water_mark() {
+        let mut c = Conn::new(&NetConfig {
+            read_buf: 16,
+            read_buf_max: 64,
+            write_buf: 8,
+            write_high_water: 32,
+            write_buf_max: 48,
+            ..NetConfig::default()
+        });
+        c.write_buf().extend_from_slice(&[0u8; 31]);
+        assert!(!c.over_high_water());
+        assert!(!c.over_output_limit());
+        c.write_buf().extend_from_slice(&[0u8; 1]);
+        assert!(c.over_high_water());
+        assert!(!c.over_output_limit());
+        c.write_buf().extend_from_slice(&[0u8; 16]);
+        assert!(c.over_output_limit());
     }
 
     #[test]

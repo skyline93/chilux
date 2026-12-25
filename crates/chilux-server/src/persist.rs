@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
-use crate::dispatch::Db;
+use crate::dispatch::{Db, ShardRecords};
 use crate::replication::Replication;
 
 /// Snapshot file magic.
@@ -866,19 +866,23 @@ pub fn write_snapshot(db: &Db, cfg: &PersistConfig) -> io::Result<u64> {
         out.write_all(&(shards as u32).to_le_bytes())?;
         out.write_all(&now.to_le_bytes())?;
 
-        for shard in 0..shards {
-            let (next_seq, records) = db.snapshot_shard(shard);
-            let section = SnapshotSection {
-                shard: shard as u32,
-                next_seq,
-                records,
-            };
-            let mut payload = Vec::with_capacity(32 + section.records.len() * 32);
-            encode_section(&section, &mut payload);
-            out.write_all(&(payload.len() as u32).to_le_bytes())?;
-            out.write_all(&crc32c(&payload).to_le_bytes())?;
-            out.write_all(&payload)?;
-            total += section.records.len() as u64;
+        // Without a journal that is replayed on restart the snapshot is the
+        // only durability, so it must be a real point in time: stream every
+        // shard under all read locks, materialising one shard at a time. With
+        // an AOF enabled the sequence watermark lets replicas catch up and the
+        // shard-at-a-time copy stays cheap.
+        let journal_replayed = db
+            .persistence()
+            .is_some_and(|persistence| persistence.cfg.appendonly);
+        if journal_replayed {
+            for shard in 0..shards {
+                let (next_seq, records) = db.snapshot_shard(shard);
+                write_section(&mut out, shard, next_seq, records, &mut total)?;
+            }
+        } else {
+            db.snapshot_consistent_into(|shard, next_seq, records| {
+                write_section(&mut out, shard, next_seq, records, &mut total)
+            })?;
         }
         out.write_all(SNAPSHOT_END)?;
         out.write_all(&total.to_le_bytes())?;
@@ -889,6 +893,27 @@ pub fn write_snapshot(db: &Db, cfg: &PersistConfig) -> io::Result<u64> {
     fs::rename(&tmp, &target)?;
     sync_dir(&target)?;
     Ok(total)
+}
+
+fn write_section<W: io::Write>(
+    out: &mut W,
+    shard: usize,
+    next_seq: u64,
+    records: ShardRecords,
+    total: &mut u64,
+) -> io::Result<()> {
+    let section = SnapshotSection {
+        shard: shard as u32,
+        next_seq,
+        records,
+    };
+    let mut payload = Vec::with_capacity(32 + section.records.len() * 32);
+    encode_section(&section, &mut payload);
+    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+    out.write_all(&crc32c(&payload).to_le_bytes())?;
+    out.write_all(&payload)?;
+    *total += section.records.len() as u64;
+    Ok(())
 }
 
 fn encode_section(section: &SnapshotSection, out: &mut Vec<u8>) {

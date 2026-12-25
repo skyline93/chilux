@@ -78,8 +78,15 @@ accepted.
 | `--port PORT` | `6379` | Listen port |
 | `--threads N` | available parallelism | Worker thread count; `1` uses a single lock-free loop |
 | `--backend mio\|io_uring` | `io_uring` on Linux, `mio` elsewhere | Event-loop backend |
-| `--maxmemory SIZE` | `0` (unlimited) | Memory limit, e.g. `256mb`, `2gb` |
+| `--maxmemory SIZE` | `0` (unlimited) | Global memory budget (entries, slot arrays and timing wheel), e.g. `256mb`, `2gb` |
 | `--maxmemory-policy POLICY` | `noeviction` | Eviction policy |
+| `--maxclients N` | `10000` | Maximum simultaneous clients |
+| `--timeout SECONDS` | `0` (disabled) | Disconnect clients idle for this long |
+| `--client-output-buffer-limit SIZE` | `64mb` | Hard per-client pending-output limit; `0` disables |
+| `--proto-max-bulk-len SIZE` | `512mb` | Largest accepted bulk string (1mb–512mb) |
+| `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` (prefer `--requirepass-file` or `CHILUX_REQUIREPASS`) |
+| `--requirepass-file PATH` | none | Read the password from a file |
+| `--enable-debug-command` | off | Allow blocking `DEBUG` subcommands such as `DEBUG SLEEP` |
 | `--slowlog-log-slower-than US` | `10000` | Slow-log threshold in microseconds; negative disables |
 | `--slowlog-max-len N` | `128` | Maximum slow-log entries |
 | `--metrics-bind ADDR` | `127.0.0.1` | Address for the Prometheus endpoint |
@@ -118,6 +125,8 @@ See [docs/observability.md](docs/observability.md) for details.
 - [Observability](docs/observability.md)
 - [Deployment](docs/deployment.md)
 - [Benchmarking](docs/benchmarking.md)
+- [Security policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
 ## Development
@@ -128,7 +137,10 @@ cargo xtask ci        # fmt check, clippy with -D warnings, workspace tests
 
 CI runs the same entry point on Linux and macOS, plus client smoke tests in four
 languages, short fuzz runs and a container build. See
-[.github/workflows/ci.yml](.github/workflows/ci.yml).
+[.github/workflows/ci.yml](.github/workflows/ci.yml). Nightly runs add Miri,
+AddressSanitizer/ThreadSanitizer, longer fuzzing, the mixed-load soak test,
+`cargo audit`/`cargo deny` and the benchmark regression check; see
+[.github/workflows/nightly.yml](.github/workflows/nightly.yml).
 
 The workspace is organized as follows:
 
