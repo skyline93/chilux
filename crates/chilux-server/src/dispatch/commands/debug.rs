@@ -16,6 +16,9 @@ pub(crate) fn cmd_debug(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
             return w.error(b"ERR value is not a valid float");
         };
         if secs > 0.0 && secs.is_finite() {
+            if !db.debug_command_enabled() {
+                return w.error(b"ERR DEBUG SLEEP is disabled; start with --enable-debug-command");
+            }
             std::thread::sleep(Duration::from_secs_f64(secs.min(3600.0)));
         }
         w.ok();

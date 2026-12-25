@@ -98,6 +98,8 @@ pub struct Server {
     /// When `sweep_idle` last ran, so it does not scan every client on every
     /// wakeup (including zero-timeout spin rounds).
     last_sweep: Instant,
+    /// Open connections, so the idle tick does not scan the slot vector.
+    open_clients: usize,
 }
 
 /// One accepted connection handed over by the acceptor thread.
@@ -148,6 +150,7 @@ impl Server {
             idle_timeout: idle_timeout_from_env(),
             spin_rounds: spin_rounds_from_env(),
             last_sweep: Instant::now(),
+            open_clients: 0,
         })
     }
 
@@ -177,6 +180,7 @@ impl Server {
             idle_timeout: idle_timeout_from_env(),
             spin_rounds: spin_rounds_from_env(),
             last_sweep: Instant::now(),
+            open_clients: 0,
         }
     }
 
@@ -216,7 +220,7 @@ impl Server {
             self.db.expire_tick();
 
             let mut timeout = self.db.expire_poll_timeout();
-            if self.idle_limit().is_some() && self.clients.iter().any(Option::is_some) {
+            if self.idle_limit().is_some() && self.open_clients > 0 {
                 // Sweep idle clients about once a second.
                 let tick = Duration::from_secs(1);
                 timeout = Some(timeout.map_or(tick, |t| t.min(tick)));
@@ -246,7 +250,9 @@ impl Server {
             }
 
             if self.ready.is_empty() {
-                // An empty scan: stop spinning, sleep until an event next round.
+                // An empty scan still has to disconnect idle clients; the
+                // sweep is rate-limited, so this is cheap.
+                self.sweep_idle_if_due();
                 spins_left = 0;
                 continue;
             }
@@ -258,10 +264,7 @@ impl Server {
                     _ => self.on_event(token, readable, writable),
                 }
             }
-            if self.idle_limit().is_some() && self.last_sweep.elapsed() >= Duration::from_secs(1) {
-                self.sweep_idle();
-                self.last_sweep = Instant::now();
-            }
+            self.sweep_idle_if_due();
             // Just finished a batch; the next one is likely already in the kernel queue, so poll with zero timeout for a few more rounds.
             spins_left = self.spin_rounds;
         }
@@ -404,6 +407,7 @@ impl Server {
             want_read: true,
             replica: None,
         });
+        self.open_clients += 1;
         true
     }
 
@@ -439,6 +443,7 @@ impl Server {
                 Err(e) if e.kind() == ErrorKind::InvalidData => {
                     // The read buffer is full without a complete command.
                     client.conn.write_buf().extend_from_slice(PROTOCOL_TOO_BIG);
+                    self.db.add_error_replies(1);
                     return false;
                 }
                 Err(_) => return false,
@@ -512,6 +517,7 @@ impl Server {
                     .conn
                     .write_buf()
                     .extend_from_slice(b"-ERR replication is not configured\r\n");
+                self.db.add_error_replies(1);
             }
             return;
         };
@@ -617,6 +623,7 @@ impl Server {
             let _ = client.conn.flush_to(&mut client.stream);
             let _ = client.stream.shutdown(Shutdown::Both);
             self.free.push(token);
+            self.open_clients = self.open_clients.saturating_sub(1);
         }
     }
 
@@ -624,6 +631,13 @@ impl Server {
     fn idle_limit(&self) -> Option<Duration> {
         let secs = self.db.timeout_secs();
         (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
+    fn sweep_idle_if_due(&mut self) {
+        if self.idle_limit().is_some() && self.last_sweep.elapsed() >= Duration::from_secs(1) {
+            self.sweep_idle();
+            self.last_sweep = Instant::now();
+        }
     }
 
     fn sweep_idle(&mut self) {

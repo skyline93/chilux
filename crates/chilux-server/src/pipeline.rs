@@ -140,6 +140,7 @@ pub fn process_buffer(
             // the error reply follows them.
             let msg = format!("-ERR Protocol error: {e}\r\n");
             wbuf.extend_from_slice(msg.as_bytes());
+            db.add_error_replies(1);
             protocol_error = true;
             break 'outer;
         }

@@ -434,3 +434,24 @@ fn ttl_churn_does_not_leak_accounted_memory() {
     }
     assert_eq!(db.memory_breakdown().total(), baseline);
 }
+
+#[test]
+fn full_sync_loading_may_exceed_maxmemory() {
+    let db = Db::new(21_000);
+    let value = vec![b'x'; 4096];
+    db.load_runtime_set(b"big", &value, 0);
+    assert_eq!(db.get(b"big").expect("stored").value().len(), 4096);
+    assert!(
+        db.memory_breakdown().total() > 21_000,
+        "full-sync records should load over the limit"
+    );
+}
+
+#[test]
+fn timer_overhead_is_part_of_admission() {
+    let db = Db::new(21_000);
+    db.set(b"k", &[b'x'; 100], 10_000).expect("first key fits");
+    assert!(db.memory_breakdown().total() <= 21_000);
+    assert!(db.set(b"j", &[b'x'; 100], 10_000).is_err());
+    assert!(db.memory_breakdown().total() <= 21_000);
+}

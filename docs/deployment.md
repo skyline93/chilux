@@ -125,6 +125,13 @@ On other hosts, use the Dockerfile above. The workspace pins the Rust toolchain 
   file sets `65536`).
 - **Threads**: `--threads 0` selects the available parallelism; `--threads 1` runs a
   single lock-free event loop.
+- **Snapshots without an AOF**: `SAVE`/`BGSAVE` stream every shard under all segment
+  read locks so the file is a real point in time; writes block for the duration of the
+  snapshot and its disk I/O. Enable `--appendonly yes` for a journaled, cheaper
+  snapshot path.
+- **Replica memory**: a full synchronisation loads the master's data set even when it
+  exceeds the replica's `maxmemory` (Redis semantics), so size the replica host for the
+  master's working set.
 
 
 ## Persistence and replication

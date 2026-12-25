@@ -467,3 +467,39 @@ fn reset_discards_authentication() {
         "-NOAUTH Authentication required.\r\n"
     );
 }
+
+#[test]
+fn set_xx_reclaims_an_expired_entry() {
+    let db = Db::new(0);
+    db.set(b"k", b"v", 10).expect("set");
+    db.advance_ms(100);
+    let before = db.stats().expired_keys;
+    let outcome = db
+        .set_conditional(b"k", b"new", None, false, false, true, false)
+        .expect("conditional set");
+    assert!(!outcome.stored);
+    assert_eq!(db.stats().expired_keys, before + 1);
+    assert!(db.get(b"k").is_none());
+}
+
+#[test]
+fn debug_sleep_requires_opt_in() {
+    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "DEBUG SLEEP 0")), "+OK\r\n");
+    assert_eq!(
+        s(&cmd(&mut db, &mut ctx, "DEBUG SLEEP 1")),
+        "-ERR DEBUG SLEEP is disabled; start with --enable-debug-command\r\n"
+    );
+    db.set_debug_command(true);
+    assert_eq!(s(&cmd(&mut db, &mut ctx, "DEBUG SLEEP 0")), "+OK\r\n");
+}
+
+#[test]
+fn protocol_errors_are_counted() {
+    let db = Db::new(0);
+    let mut ctx = new_ctx();
+    let mut out = Vec::new();
+    let (_, ok) = crate::pipeline::process_buffer(&db, &mut ctx, b"*x\r\n", &mut out, 0, 0);
+    assert!(!ok);
+    assert!(db.error_replies() >= 1);
+}

@@ -260,3 +260,16 @@ fn mset_is_all_or_nothing_and_deduplicates_keys() {
         .expect("mset");
     assert_eq!(db.get(b"k").expect("value").value(), b"second");
 }
+
+#[test]
+fn mset_shrink_releases_accounted_memory() {
+    let db = Db::new(0);
+    db.set(b"k", &[b'x'; 1000], 0).expect("set");
+    let before = db.memory_breakdown().total();
+    db.mset(&[(b"k", b"y")]).expect("mset");
+    assert_eq!(db.get(b"k").expect("value").value(), b"y");
+    assert!(
+        db.memory_breakdown().total() < before,
+        "shrinking MSET must release the old entry bytes"
+    );
+}

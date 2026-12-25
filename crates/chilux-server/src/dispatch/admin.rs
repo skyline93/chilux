@@ -16,9 +16,9 @@ pub(super) fn cmd_auth(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut
         return w.error(b"WRONGPASS invalid username-password pair or user is disabled.");
     }
     let password = cmd.get(cmd.len() - 1).expect("arity checked");
-    if db.check_password(password) {
+    if let Some(generation) = db.authenticate(password) {
         ctx.authenticated = true;
-        ctx.auth_generation = db.credential_generation();
+        ctx.auth_generation = generation;
         w.ok();
     } else {
         w.error(b"WRONGPASS invalid username-password pair or user is disabled.");
@@ -26,36 +26,39 @@ pub(super) fn cmd_auth(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut
 }
 
 pub(super) fn cmd_hello(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx) {
-    if db.requirepass_enabled()
-        && !(ctx.authenticated && ctx.auth_generation == db.credential_generation())
-    {
-        // Only a HELLO that carries an AUTH *option* can authenticate the
-        // connection; a value that happens to equal "auth" (for example a
-        // SETNAME argument) does not count.
-        let mut j = if cmd.len() > 1 && parse_int(cmd.get(1).expect("index in range")).is_some() {
-            2
+    if let Some(generation) = db.auth_snapshot() {
+        if ctx.authenticated && ctx.auth_generation == generation {
+            // Authenticated at the current credential generation.
         } else {
-            1
-        };
-        let mut has_auth = false;
-        while j < cmd.len() {
-            let option = cmd.get(j).expect("index in range");
-            if eq(option, b"auth") {
-                has_auth = true;
-                break;
-            }
-            if eq(option, b"setname") {
-                j += 2;
+            // Only a HELLO that carries an AUTH *option* can authenticate the
+            // connection; a value that happens to equal "auth" (for example a
+            // SETNAME argument) does not count.
+            let mut j = if cmd.len() > 1 && parse_int(cmd.get(1).expect("index in range")).is_some()
+            {
+                2
             } else {
-                break;
+                1
+            };
+            let mut has_auth = false;
+            while j < cmd.len() {
+                let option = cmd.get(j).expect("index in range");
+                if eq(option, b"auth") {
+                    has_auth = true;
+                    break;
+                }
+                if eq(option, b"setname") {
+                    j += 2;
+                } else {
+                    break;
+                }
             }
-        }
-        if !has_auth {
-            return w.error(
-                b"NOAUTH HELLO must be called with the client already authenticated, \
+            if !has_auth {
+                return w.error(
+                    b"NOAUTH HELLO must be called with the client already authenticated, \
                   otherwise the HELLO <proto> AUTH <user> <pass> option can be used to \
                   authenticate the client and select the RESP protocol version at the same time",
-            );
+                );
+            }
         }
     }
     let mut proto = ctx.version;
@@ -87,11 +90,14 @@ pub(super) fn cmd_hello(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mu
             }
             let user = cmd.get(i + 1).expect("bounds checked");
             let password = cmd.get(i + 2).expect("bounds checked");
-            if !eq(user, b"default") || !db.check_password(password) {
+            if !eq(user, b"default") {
                 return w.error(b"WRONGPASS invalid username-password pair or user is disabled.");
             }
+            let Some(generation) = db.authenticate(password) else {
+                return w.error(b"WRONGPASS invalid username-password pair or user is disabled.");
+            };
             ctx.authenticated = true;
-            ctx.auth_generation = db.credential_generation();
+            ctx.auth_generation = generation;
             i += 3;
         } else if eq(opt, b"setname") {
             if i + 1 >= cmd.len() {
@@ -588,7 +594,7 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                     // this connection; the generation bump invalidates every
                     // session authenticated with the old password.
                     ctx.authenticated = true;
-                    ctx.auth_generation = db.credential_generation();
+                    ctx.auth_generation = db.auth_snapshot().unwrap_or(0);
                 }
             }
         }

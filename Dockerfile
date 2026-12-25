@@ -8,12 +8,13 @@
 # `RUSTFLAGS` is a build argument so a release can opt into
 # `-C target-cpu=x86-64-v3` on amd64 while arm64 uses the default baseline.
 
-# Pinned by digest so the compiler and Alpine base behind a signed release
-# cannot change silently; the tag is only the human-readable source. The Rust
-# version itself still comes from rust-toolchain.toml. Bump the digest with a
-# dependency bot when needed.
+# Pinned by digest to an OCI image index (linux/amd64 and linux/arm64) so the
+# compiler and Alpine base behind a signed release cannot change silently; the
+# tag is only the human-readable source. The Rust version itself still comes
+# from rust-toolchain.toml. Bump the digest with a dependency bot when needed.
 FROM rust:alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS chef
-RUN apk add --no-cache musl-dev
+# musl-dev is pinned to the Alpine 3.25.1 package set of the image digest above.
+RUN apk add --no-cache musl-dev=1.2.6-r7
 WORKDIR /src
 RUN cargo install cargo-chef --version 0.1.79 --locked
 
@@ -29,10 +30,10 @@ ARG RUSTFLAGS=""
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo .cargo
 COPY --from=planner /src/recipe.json recipe.json
-RUN if [ -n "${RUSTFLAGS:-}" ]; then export RUSTFLAGS; fi; \
+RUN if [ -n "${RUSTFLAGS:-}" ]; then export RUSTFLAGS; else unset RUSTFLAGS; fi; \
     cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
-RUN if [ -n "${RUSTFLAGS:-}" ]; then export RUSTFLAGS; fi; \
+RUN if [ -n "${RUSTFLAGS:-}" ]; then export RUSTFLAGS; else unset RUSTFLAGS; fi; \
     cargo build --release --locked -p chilux-server
 # Ships an empty, writable data directory for --dir/persistence settings.
 RUN mkdir -p /data && chown 65532:65532 /data

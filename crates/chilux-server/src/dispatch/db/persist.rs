@@ -3,30 +3,31 @@
 use super::super::*;
 
 impl Db {
-    /// Copy every shard while holding all segment read locks.
+    /// Stream every shard to `write` while holding all segment read locks.
     ///
     /// This is the durable point-in-time snapshot used when no journal is
-    /// enabled: with `--appendonly no`, a shard-at-a-time copy could miss a
-    /// write that lands in an already-scanned slot. The copy happens under the
-    /// locks; the file is written afterwards.
-    pub fn snapshot_consistent(&self) -> Vec<(u64, ShardRecords)> {
+    /// replayed on restart. Only one shard's records are materialised at a
+    /// time, so the copy does not need a second copy of the whole data set;
+    /// the locks are held across the write so the snapshot stays consistent.
+    pub fn snapshot_consistent_into<F>(&self, mut write: F) -> std::io::Result<()>
+    where
+        F: FnMut(usize, u64, ShardRecords) -> std::io::Result<()>,
+    {
         let now = self.now_ms();
         let wall_now = crate::persist::wall_now_ms_u64();
         let guards: Vec<_> = self.segs.iter().map(|seg| seg.read()).collect();
-        guards
-            .iter()
-            .map(|guard| {
-                let mut records = Vec::with_capacity(guard.table.len());
-                for entry in guard.table.iter() {
-                    if entry.is_expired(now) {
-                        continue;
-                    }
-                    let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
-                    records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+        for (shard, guard) in guards.iter().enumerate() {
+            let mut records = Vec::with_capacity(guard.table.len());
+            for entry in guard.table.iter() {
+                if entry.is_expired(now) {
+                    continue;
                 }
-                (guard.next_seq, records)
-            })
-            .collect()
+                let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
+                records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+            }
+            write(shard, guard.next_seq, records)?;
+        }
+        Ok(())
     }
 
     /// Copy one shard for a snapshot or a full synchronisation.
@@ -163,7 +164,7 @@ impl Db {
                     self.expire_at_unix_ms(*expire_unix_ms as i64)
                 };
                 let hash = self.hash(key);
-                self.seg(hash).write().set_expire(hash, key, expire);
+                self.seg(hash).write().set_expire_force(hash, key, expire);
             }
             Record::Flush => {
                 for seg in &*self.segs {
@@ -177,21 +178,28 @@ impl Db {
     ///
     /// Unlike [`Db::replay_record`], this path runs while the server is live, so it goes
     /// through the normal write path and is journaled if journaling is enabled.
-    pub fn load_runtime_set(
-        &self,
-        key: &[u8],
-        value: &[u8],
-        expire_unix_ms: u64,
-    ) -> Result<(), OutOfMemory> {
+    pub fn load_runtime_set(&self, key: &[u8], value: &[u8], expire_unix_ms: u64) {
         if expire_unix_ms != 0 && expire_unix_ms <= wall_now_ms() as u64 {
             self.remove(key);
-            return Ok(());
+            return;
         }
         let expire = if expire_unix_ms == 0 {
             0
         } else {
             self.expire_at_unix_ms(expire_unix_ms as i64)
         };
-        self.set(key, value, expire).map(|_| ())
+        let hash = self.hash(key);
+        let now = self.now_ms();
+        let mut entry = Entry::new(hash, key, value, expire);
+        entry.set_lru((now / 1000) as u32);
+        let mut seg = self.seg(hash).write();
+        drop(seg.insert_force(entry, key, expire));
+        let ack = seg.log(Record::Set {
+            key: key.to_vec(),
+            value: value.to_vec(),
+            expire_unix_ms,
+        });
+        drop(seg);
+        wait_ack(ack);
     }
 }

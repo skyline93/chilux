@@ -59,6 +59,8 @@ pub struct Config {
     pub show_version: bool,
     /// Probe the local listener and exit (container health check).
     pub healthcheck: bool,
+    /// Allow `DEBUG SLEEP` and other blocking diagnostics.
+    pub enable_debug_command: bool,
 }
 
 impl Default for Config {
@@ -89,6 +91,7 @@ impl Default for Config {
             show_help: false,
             show_version: false,
             healthcheck: false,
+            enable_debug_command: false,
         }
     }
 }
@@ -132,6 +135,10 @@ impl Config {
                 }
                 "--healthcheck" => {
                     cfg.healthcheck = true;
+                    continue;
+                }
+                "--enable-debug-command" => {
+                    cfg.enable_debug_command = true;
                     continue;
                 }
                 _ => {}
@@ -281,7 +288,9 @@ impl Config {
             return Ok(data);
         }
         if let Ok(value) = std::env::var("CHILUX_REQUIREPASS") {
-            return Ok(value.into_bytes());
+            if !value.is_empty() {
+                return Ok(value.into_bytes());
+            }
         }
         Ok(self.requirepass.clone().into_bytes())
     }
@@ -499,6 +508,7 @@ OPTIONS:
   --appendfsync <POLICY>          always|everysec|no, default everysec
   --replicaof <HOST> <PORT>       Follow a master at startup
   --healthcheck                   Connect to the local port and send PING; used as a container health check
+  --enable-debug-command          Allow blocking DEBUG subcommands such as DEBUG SLEEP
   -h, --help                      Print this help
   -V, --version                   Print the version
 ",
@@ -560,6 +570,7 @@ mod tests {
         assert_eq!(cfg.maxclients, 10_000);
         assert_eq!(cfg.timeout_secs, 0);
         assert_eq!(cfg.proto_max_bulk_len, 512 * 1024 * 1024);
+        assert!(!cfg.enable_debug_command);
         assert!(cfg.requirepass.is_empty());
         assert!(cfg.resolved_threads() >= 1);
     }

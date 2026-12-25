@@ -95,6 +95,7 @@ fn main() -> ExitCode {
     db.set_maxclients(cfg.maxclients);
     db.set_timeout_secs(cfg.timeout_secs);
     db.set_client_output_buffer_limit(cfg.effective_client_output_buffer_limit());
+    db.set_debug_command(cfg.enable_debug_command);
     db.set_bind(&cfg.bind);
     db.set_proto_max_bulk_len(cfg.proto_max_bulk_len);
     let requirepass = match cfg.resolved_requirepass() {

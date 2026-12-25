@@ -91,7 +91,10 @@ pub fn pipeline_bytes(data: &[u8], sharded: bool) {
             src_off += take;
         }
         out.clear();
-        let (consumed, ok) = process_buffer(&db, &mut ctx, &pending, &mut out, 0, 0);
+        let write_limit = usize::from(data.first().copied().unwrap_or(0)) % 2048 + 1;
+        let already_sent = usize::from(data.get(1).copied().unwrap_or(0)) % 256;
+        let (consumed, ok) =
+            process_buffer(&db, &mut ctx, &pending, &mut out, write_limit, already_sent);
         assert!(
             consumed <= pending.len(),
             "pipeline consumed past the buffer"

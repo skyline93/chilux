@@ -84,7 +84,7 @@ replica as read-only operationally until it is promoted.
 | `CONFIG GET pattern` / `CONFIG SET parameter value` | Inspect parameters; `maxmemory`, `maxmemory-policy`, `slowlog-log-slower-than` and `slowlog-max-len` take effect at runtime. Persistence parameters (`appendonly`, `appendfsync`, `appendfilename`, `dir`, `dbfilename`) and `save` are reported but fixed at startup. |
 | `SLOWLOG GET [count]` / `LEN` / `RESET` | Inspect and reset the slow log. |
 | `TIME` | Return Unix seconds and microseconds. |
-| `DEBUG SLEEP seconds`, `DEBUG JMAP`, `DEBUG SET-ACTIVE-EXPIRE 0\|1`, `DEBUG OBJECT key` | Diagnostic helpers used by Redis compatibility test suites. |
+| `DEBUG SLEEP seconds`, `DEBUG JMAP`, `DEBUG SET-ACTIVE-EXPIRE 0\|1`, `DEBUG OBJECT key` | Diagnostic helpers used by Redis compatibility test suites. `DEBUG SLEEP` with a positive duration requires `--enable-debug-command`. |
 
 ## Not implemented
 

@@ -48,7 +48,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - TTL polling wakes at the next real deadline instead of every 50 ms per worker.
 - Linux worker affinity reads the cgroup CPU set and no longer ignores failures.
 
-- Review follow-ups: timer-key memory is released on `EXPIRE`/`DEL`, slot-array
+- Timer-key memory is released on `EXPIRE`/`DEL`, slot-array
   allocation is reserved with the entry under one admission CAS, `MSET` applies
   the whole batch under one set of segment locks, SAVE/BGSAVE without a journal
   takes a consistent all-shard snapshot, `CONFIG SET` validates every pair before
@@ -57,6 +57,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rejects bodies/methods that would desynchronise framing.
 - `--requirepass-file` and `CHILUX_REQUIREPASS` are the preferred password sources;
   `--healthcheck` probes the listener and is used by the container health check.
+
+- Authentication state is one locked snapshot (rotation
+  cannot stamp an old password with a new generation), idle sweeps run on quiet
+  servers, `SET XX` reclaims expired entries, `next_expire` uses a CAS, INCR
+  validates before evicting, MSET reserves the whole batch before inserting,
+  TTL metadata is part of admission, full-sync loading may exceed `maxmemory`,
+  consistent snapshots stream one shard at a time, and the snapshot durability
+  check follows whether an AOF is replayed. `DEBUG SLEEP` requires an explicit
+  opt-in, protocol errors are counted, and the release workflow is serialized.
+- `--enable-debug-command` gates blocking `DEBUG` subcommands.
 
 ### Changed
 

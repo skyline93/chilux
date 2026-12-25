@@ -72,6 +72,7 @@ The password source precedence is `--requirepass-file`, then the
 | Flag | Description |
 |---|---|
 | `--healthcheck` | Connect to the local port, send `PING` and exit non-zero unless a RESP reply arrives. Used as the container health check; `CHILUX_HEALTHCHECK_PORT`/`CHILUX_HEALTHCHECK_BIND` override the probe target. |
+| `--enable-debug-command` | Allow blocking `DEBUG` subcommands such as `DEBUG SLEEP`. Off by default; `DEBUG SLEEP 0` is always accepted. |
 | `-h`, `--help` | Print the help text and exit. |
 | `-V`, `--version` | Print the version and exit. |
 

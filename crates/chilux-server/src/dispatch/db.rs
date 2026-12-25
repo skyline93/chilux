@@ -57,9 +57,12 @@ impl Db {
             client_output_buffer_limit: AtomicUsize::new(64 * 1024 * 1024),
             bind: std::sync::Mutex::new("127.0.0.1".to_owned()),
             proto_max_bulk_len: AtomicUsize::new(512 * 1024 * 1024),
-            requirepass: std::sync::Mutex::new(None),
+            auth: std::sync::Mutex::new(AuthState {
+                password: None,
+                generation: 0,
+            }),
             requirepass_set: AtomicBool::new(false),
-            auth_generation: AtomicU64::new(0),
+            debug_command: AtomicBool::new(false),
             error_replies: AtomicU64::new(0),
             active_expire: AtomicBool::new(true),
             active_scan_at: AtomicU64::new(0),
@@ -254,52 +257,60 @@ impl Db {
 
     /// Set or clear the password required from new connections.
     ///
-    /// Every change bumps the credential generation, which invalidates
-    /// connections that authenticated with the previous password.
+    /// The password and generation change under one lock, so a session can
+    /// never be stamped with a generation newer than the password it matched.
     pub fn set_requirepass(&self, password: &[u8]) {
-        let mut slot = self.requirepass.lock().expect("requirepass lock poisoned");
-        if password.is_empty() {
-            *slot = None;
-            self.requirepass_set.store(false, Ordering::Release);
+        let mut state = self.auth.lock().expect("auth lock poisoned");
+        state.password = if password.is_empty() {
+            None
         } else {
-            *slot = Some(password.to_vec());
-            self.requirepass_set.store(true, Ordering::Release);
-        }
-        self.auth_generation.fetch_add(1, Ordering::Release);
+            Some(password.to_vec())
+        };
+        state.generation = state.generation.wrapping_add(1);
+        // Publish after the state so an enabled flag always sees a password.
+        self.requirepass_set
+            .store(state.password.is_some(), Ordering::Release);
     }
 
-    /// Credential generation used by [`Db::set_requirepass`].
-    pub fn credential_generation(&self) -> u64 {
-        self.auth_generation.load(Ordering::Acquire)
+    /// Enable blocking `DEBUG` subcommands.
+    pub fn set_debug_command(&self, enabled: bool) {
+        self.debug_command.store(enabled, Ordering::Relaxed);
     }
 
-    /// Whether a password is configured.
+    /// Whether blocking `DEBUG` subcommands are enabled.
+    pub fn debug_command_enabled(&self) -> bool {
+        self.debug_command.load(Ordering::Relaxed)
+    }
+
+    /// Whether a password is configured (fast path for the command gate).
     pub fn requirepass_enabled(&self) -> bool {
         self.requirepass_set.load(Ordering::Acquire)
     }
 
-    /// Check a password in constant time; `false` when no password is set.
-    pub fn check_password(&self, password: &[u8]) -> bool {
-        let slot = self.requirepass.lock().expect("requirepass lock poisoned");
-        let Some(expected) = slot.as_deref() else {
-            return false;
-        };
+    /// Current credential generation, or `None` when authentication is off.
+    ///
+    /// The enabled state and generation are read under the same lock as the
+    /// password, so a rotation cannot produce a torn snapshot.
+    pub fn auth_snapshot(&self) -> Option<u64> {
+        if !self.requirepass_set.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.auth.lock().expect("auth lock poisoned");
+        state.password.as_ref().map(|_| state.generation)
+    }
+
+    /// Validate a password and return the generation it matched, atomically.
+    pub fn authenticate(&self, password: &[u8]) -> Option<u64> {
+        let state = self.auth.lock().expect("auth lock poisoned");
+        let expected = state.password.as_deref()?;
         if expected.len() != password.len() {
-            return false;
+            return None;
         }
         let mut diff = 0u8;
         for (a, b) in expected.iter().zip(password) {
             diff |= a ^ b;
         }
-        diff == 0
-    }
-
-    /// Current password value for `CONFIG GET requirepass`.
-    pub fn requirepass_value(&self) -> Option<Vec<u8>> {
-        self.requirepass
-            .lock()
-            .expect("requirepass lock poisoned")
-            .clone()
+        (diff == 0).then_some(state.generation)
     }
 
     /// Record client-visible error replies.
@@ -358,11 +369,18 @@ impl Db {
         let now = self.now_ms();
         // Clear a due (or stale) minimum even when the scan itself is gated,
         // otherwise `expire_poll_timeout` keeps returning zero and spins.
-        if self.next_expire.load(Ordering::Relaxed) <= now {
-            self.next_expire.store(
-                now.saturating_add(ACTIVE_EXPIRE_INTERVAL_MS),
+        let floor = now.saturating_add(ACTIVE_EXPIRE_INTERVAL_MS);
+        let mut current = self.next_expire.load(Ordering::Relaxed);
+        while current <= now {
+            match self.next_expire.compare_exchange_weak(
+                current,
+                floor,
                 Ordering::Relaxed,
-            );
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
         }
         let next = self.active_scan_at.load(Ordering::Relaxed);
         if now < next {

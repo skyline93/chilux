@@ -214,6 +214,8 @@ pub struct Server {
     wake_armed: bool,
     /// A wakeup was received; the main loop checks the stop flag.
     woke: bool,
+    /// Open connections, so the idle timer does not scan the slot vector.
+    open_clients: usize,
     accept_armed: bool,
     accept_disabled: bool,
     timer_armed: bool,
@@ -276,6 +278,7 @@ impl Server {
             waker,
             wake_armed: false,
             woke: false,
+            open_clients: 0,
             accept_armed: false,
             accept_disabled: false,
             timer_armed: false,
@@ -522,6 +525,7 @@ impl Server {
             rd_shutdown: false,
             replica: None,
         });
+        self.open_clients += 1;
         self.maybe_arm_recv(idx);
         Ok(())
     }
@@ -564,6 +568,7 @@ impl Server {
                             if client.conn.append_read(&data[..len]).is_err() {
                                 // Half a command already fills the read buffer: close as a protocol error.
                                 client.conn.write_buf().extend_from_slice(PROTOCOL_TOO_BIG);
+                                self.db.add_error_replies(1);
                                 client.closing = true;
                             } else {
                                 process = true;
@@ -672,6 +677,7 @@ impl Server {
                     .conn
                     .write_buf()
                     .extend_from_slice(b"-ERR replication is not configured\r\n");
+                self.db.add_error_replies(1);
             }
             return;
         };
@@ -834,6 +840,7 @@ impl Server {
             self.db.connection_closed();
             let _ = client.stream.shutdown(Shutdown::Both);
             self.free.push(idx);
+            self.open_clients = self.open_clients.saturating_sub(1);
         }
     }
 

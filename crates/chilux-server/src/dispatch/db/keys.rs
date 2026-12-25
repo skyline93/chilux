@@ -173,13 +173,13 @@ impl Db {
         Ok(old.filter(|e| !e.is_expired(now)))
     }
 
-    /// `MSET`: apply the whole batch under one admission decision and one set
-    /// of segment write locks.
+    /// `MSET`: apply the whole batch under one admission reservation.
     ///
     /// Duplicate keys are collapsed last-value-wins. All involved segments are
-    /// locked in index order, the total cost is pre-checked after optional
-    /// cross-segment eviction, and only then is anything written, so a budget
-    /// failure cannot leave a prefix of the pairs applied.
+    /// locked in index order, the exact entry and slot-growth cost is reserved
+    /// in the shared budget, and only then are the prepaid inserts applied.
+    /// Other writers cannot consume the reserved bytes, so a later pair cannot
+    /// fail after earlier pairs were written.
     pub fn mset(&self, pairs: &[(&[u8], &[u8])]) -> Result<(), OutOfMemory> {
         // Last value wins for duplicate keys.
         let mut items: Vec<(&[u8], &[u8], u64)> = Vec::with_capacity(pairs.len());
@@ -197,76 +197,90 @@ impl Db {
         let policy = self.policy();
         let n = self.segs.len();
 
-        // Estimate the total cost. Slot growth is charged once per segment for
-        // all of its new keys, not once per key.
-        let mut total = 0usize;
-        let mut new_per_segment = vec![0usize; n];
-        let mut seg_indices: Vec<usize> = Vec::new();
-        for (key, value, hash) in &items {
-            let seg_idx = (*hash as usize) % n;
-            if !seg_indices.contains(&seg_idx) {
-                seg_indices.push(seg_idx);
-            }
-            let guard = self.segs[seg_idx].read();
-            let existing = guard.table.get(*hash, key);
-            if existing.is_none() {
-                new_per_segment[seg_idx] += 1;
-            }
-            let new_size = chilux_store::ENTRY_HEADER_LEN + key.len() + value.len();
-            let old_size = existing.map_or(0, |entry| entry.total_len());
-            total = total.saturating_add(new_size).saturating_sub(old_size);
-        }
-        for (idx, count) in new_per_segment.iter().enumerate() {
-            if *count > 0 {
-                total = total
-                    .saturating_add(self.segs[idx].read().table.slot_growth_for_inserts(*count));
-            }
-        }
+        // Retry after eviction if the first reservation does not fit. The
+        // guards are dropped while evicting, so no segment lock is held across
+        // a journal acknowledgement wait.
+        for attempt in 0..4 {
+            let mut seg_indices: Vec<usize> = items
+                .iter()
+                .map(|(_, _, hash)| (*hash as usize) % n)
+                .collect();
+            seg_indices.sort_unstable();
+            seg_indices.dedup();
+            let mut guards: Vec<_> = seg_indices
+                .iter()
+                .map(|&idx| self.segs[idx].write())
+                .collect();
 
-        let evict_acks = self.evict_globally(policy, now_secs, total);
-        for ack in evict_acks {
-            wait_ack(Some(ack));
-        }
+            let mut total_new = 0usize;
+            let mut total_old = 0usize;
+            let mut new_per_segment = vec![0usize; n];
+            for (key, value, hash) in &items {
+                let seg_idx = (*hash as usize) % n;
+                let pos = seg_indices
+                    .binary_search(&seg_idx)
+                    .expect("segment index collected above");
+                let existing = guards[pos].table.get(*hash, key);
+                if existing.is_none() {
+                    new_per_segment[seg_idx] += 1;
+                }
+                total_new = total_new
+                    .saturating_add(chilux_store::ENTRY_HEADER_LEN + key.len() + value.len());
+                total_old = total_old.saturating_add(existing.map_or(0, |e| e.total_len()));
+            }
+            let mut growth = 0usize;
+            for (idx, count) in new_per_segment.iter().enumerate() {
+                if *count > 0 {
+                    let pos = seg_indices
+                        .binary_search(&idx)
+                        .expect("segment with new keys is locked");
+                    growth =
+                        growth.saturating_add(guards[pos].table.slot_growth_for_inserts(*count));
+                }
+            }
 
-        seg_indices.sort_unstable();
-        let mut guards: Vec<_> = seg_indices
-            .iter()
-            .map(|&idx| self.segs[idx].write())
-            .collect();
+            let net_new = total_new.saturating_sub(total_old);
+            let shrink = total_old.saturating_sub(total_new);
+            let need = net_new.saturating_add(growth);
 
-        if !self.budget.would_fit(total) {
+            if self.budget.try_reserve_with_overhead(net_new, growth) {
+                let mut acks = Vec::new();
+                for (key, value, hash) in &items {
+                    let seg_idx = (*hash as usize) % n;
+                    let pos = seg_indices
+                        .binary_search(&seg_idx)
+                        .expect("segment index collected above");
+                    let mut entry = Entry::new(*hash, key, value, 0);
+                    entry.set_lru(now_secs as u32);
+                    guards[pos].insert_prepaid(entry, key, 0);
+                    if let Some(ack) = guards[pos].log(Record::Set {
+                        key: key.to_vec(),
+                        value: value.to_vec(),
+                        expire_unix_ms: 0,
+                    }) {
+                        acks.push(ack);
+                    }
+                }
+                drop(guards);
+                if shrink > 0 {
+                    self.budget.release(shrink);
+                }
+                for ack in acks {
+                    wait_ack(Some(ack));
+                }
+                return Ok(());
+            }
+
             drop(guards);
-            return Err(OutOfMemory);
-        }
-
-        let mut acks = Vec::new();
-        let mut evicted = 0usize;
-        for (key, value, hash) in items {
-            let seg_idx = (hash as usize) % n;
-            let pos = seg_indices
-                .binary_search(&seg_idx)
-                .expect("segment index collected above");
-            let mut entry = Entry::new(hash, key, value, 0);
-            entry.set_lru(now_secs as u32);
-            let (_, evicted_here) = guards[pos].insert_entry(entry, key, 0, policy, now_secs)?;
-            evicted += evicted_here;
-            if let Some(ack) = guards[pos].log(Record::Set {
-                key: key.to_vec(),
-                value: value.to_vec(),
-                expire_unix_ms: 0,
-            }) {
-                acks.push(ack);
+            if policy == EvictionPolicy::NoEviction || attempt == 3 {
+                return Err(OutOfMemory);
+            }
+            let acks = self.evict_globally(policy, now_secs, need);
+            for ack in acks {
+                wait_ack(Some(ack));
             }
         }
-        drop(guards);
-        for ack in acks {
-            wait_ack(Some(ack));
-        }
-        if evicted > 0 {
-            self.evicted_keys
-                .fetch_add(evicted as u64, Ordering::Relaxed);
-        }
-        Ok(())
+        Err(OutOfMemory)
     }
 
     /// Conditional SET performed under **one** segment write lock.
@@ -323,17 +337,29 @@ impl Db {
         // under the write lock below.
         if nx || xx {
             let guard = self.seg(hash).read();
-            let live = guard
-                .table
-                .get(hash, key)
-                .filter(|entry| !entry.is_expired(now));
-            let exists = live.is_some();
+            let raw = guard.table.get(hash, key);
+            let exists = raw.is_some_and(|entry| !entry.is_expired(now));
+            let expired = raw.is_some_and(|entry| entry.is_expired(now));
             if (nx && exists) || (xx && !exists) {
                 let old = if want_old {
-                    live.map(|entry| entry.value().to_vec())
+                    raw.filter(|entry| !entry.is_expired(now))
+                        .map(|entry| entry.value().to_vec())
                 } else {
                     None
                 };
+                drop(guard);
+                // XX on an expired key must still reclaim and count it.
+                if xx && !exists && expired {
+                    let mut seg = self.seg(hash).write();
+                    if seg
+                        .table
+                        .get(hash, key)
+                        .is_some_and(|entry| entry.is_expired(now))
+                    {
+                        seg.take_entry(hash, key);
+                        self.expired_keys.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 return Ok(SetOutcome { stored: false, old });
             }
         }

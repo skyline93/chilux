@@ -156,6 +156,17 @@ impl MemoryBudget {
         subtract_saturating(&self.total, bytes);
     }
 
+    /// Account bytes past the limit. Used when loading a replica's full sync,
+    /// where Redis semantics are to load over `maxmemory` rather than fail.
+    pub fn reserve_unchecked(&self, entry_bytes: usize, overhead_bytes: usize) {
+        let add = entry_bytes.saturating_add(overhead_bytes);
+        self.total.fetch_add(add, Ordering::Relaxed);
+        if overhead_bytes > 0 {
+            self.overhead.fetch_add(overhead_bytes, Ordering::Relaxed);
+        }
+        self.note_peak();
+    }
+
     /// Add to the non-entry (slot and timing-wheel) accounting.
     pub fn add_overhead(&self, bytes: usize) {
         // Add to `total` first: `used()` may over-report for a moment, but it

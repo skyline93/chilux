@@ -61,6 +61,10 @@ impl ConnCtx {
     }
 }
 
+/// Conservative per-timer overhead reserved with the entry: one wheel node
+/// plus the key copy. The wheel's sync releases any overestimate.
+const TIMER_OVERHEAD_BYTES: usize = 64;
+
 /// Timer stored in the timing wheel: on expiry, the entry is looked up by hash + key.
 ///
 /// The key holds its own copy rather than pointing into the entry — an overwrite
@@ -168,6 +172,14 @@ impl Segment {
         }
     }
 
+    /// Attach a timing-wheel node whose bytes were reserved by the caller.
+    fn arm_prepaid(&mut self, hash: u64, key: &[u8], expire_ms: u64, prepaid: usize) {
+        // These bytes are already in the budget; mark them accounted so the
+        // wheel sync only settles the difference.
+        self.wheel_accounted = self.wheel_accounted.saturating_add(prepaid);
+        self.arm(hash, key, expire_ms);
+    }
+
     /// Attach a timing-wheel node to the current entry.
     pub(super) fn arm(&mut self, hash: u64, key: &[u8], expire_ms: u64) {
         let idx = self.wheel.insert(
@@ -196,15 +208,27 @@ impl Segment {
         let Some(timer) = self.table.get(hash, key).map(|e| e.timer()) else {
             return false;
         };
+        let prepaid = if expire_ms != 0 {
+            key.len().saturating_add(TIMER_OVERHEAD_BYTES)
+        } else {
+            0
+        };
+        if prepaid > 0 && !self.budget.try_reserve_with_overhead(0, prepaid) {
+            // Keep the old TTL rather than exceeding maxmemory.
+            return false;
+        }
         if let Some(idx) = timer {
             self.cancel_timer(idx);
         }
         self.table.set_entry_timer(hash, key, None);
         if !self.table.set_expire(hash, key, expire_ms) {
+            if prepaid > 0 {
+                self.budget.release_overhead(prepaid);
+            }
             return false;
         }
         if expire_ms != 0 {
-            self.arm(hash, key, expire_ms);
+            self.arm_prepaid(hash, key, expire_ms, prepaid);
         }
         true
     }
@@ -230,15 +254,20 @@ impl Segment {
         now_secs: u64,
     ) -> Result<(Option<Entry>, usize), OutOfMemory> {
         let hash = entry.header().hash;
+        let prepaid = if expire_ms != 0 {
+            key.len().saturating_add(TIMER_OVERHEAD_BYTES)
+        } else {
+            0
+        };
         let mut evicted = 0;
         loop {
-            match self.table.insert(entry) {
+            match self.table.insert_with_overhead(entry, prepaid) {
                 Ok(old) => {
                     if let Some(old) = &old {
                         self.disarm(old);
                     }
                     if expire_ms != 0 {
-                        self.arm(hash, key, expire_ms);
+                        self.arm_prepaid(hash, key, expire_ms, prepaid);
                     }
                     return Ok((old, evicted));
                 }
@@ -263,6 +292,81 @@ impl Segment {
                 }
             }
         }
+    }
+
+    /// Insert an entry past `maxmemory`, accounting it without an admission
+    /// check. Used by full-sync loading, matching Redis's over-limit replay.
+    pub(super) fn insert_force(
+        &mut self,
+        entry: Entry,
+        key: &[u8],
+        expire_ms: u64,
+    ) -> Option<Entry> {
+        let hash = entry.header().hash;
+        let new_size = entry.total_len();
+        let old_size = self.table.get(hash, key).map_or(0, |old| old.total_len());
+        let growth = if self.table.get(hash, key).is_some() {
+            0
+        } else {
+            self.table.slot_growth_for_insert()
+        };
+        let timer = if expire_ms != 0 {
+            key.len().saturating_add(TIMER_OVERHEAD_BYTES)
+        } else {
+            0
+        };
+        if old_size > 0 {
+            self.budget.release(old_size);
+        }
+        self.budget
+            .reserve_unchecked(new_size, growth.saturating_add(timer));
+        let old = self.table.insert_prepaid(entry);
+        if let Some(old) = &old {
+            self.disarm(old);
+        }
+        if expire_ms != 0 {
+            self.arm_prepaid(hash, key, expire_ms, timer);
+        }
+        old
+    }
+
+    /// Change the expiry past `maxmemory` (replay/full-sync path).
+    pub(super) fn set_expire_force(&mut self, hash: u64, key: &[u8], expire_ms: u64) -> bool {
+        let Some(timer) = self.table.get(hash, key).map(|entry| entry.timer()) else {
+            return false;
+        };
+        if let Some(idx) = timer {
+            self.cancel_timer(idx);
+        }
+        self.table.set_entry_timer(hash, key, None);
+        if !self.table.set_expire(hash, key, expire_ms) {
+            return false;
+        }
+        if expire_ms != 0 {
+            let timer = key.len().saturating_add(TIMER_OVERHEAD_BYTES);
+            self.budget.reserve_unchecked(0, timer);
+            self.arm_prepaid(hash, key, expire_ms, timer);
+        }
+        true
+    }
+
+    /// Insert an entry whose budget cost (including slot and timer growth) was
+    /// reserved by the caller.
+    pub(super) fn insert_prepaid(
+        &mut self,
+        entry: Entry,
+        key: &[u8],
+        expire_ms: u64,
+    ) -> Option<Entry> {
+        let hash = entry.header().hash;
+        let old = self.table.insert_prepaid(entry);
+        if let Some(old) = &old {
+            self.disarm(old);
+        }
+        if expire_ms != 0 {
+            self.arm(hash, key, expire_ms);
+        }
+        old
     }
 
     /// Advance the timing wheel and remove expired entries, examining at most `budget` nodes.
@@ -337,6 +441,12 @@ impl MemoryBreakdown {
 /// locks only the segment it hits — there is a single copy of the data and no
 /// cross-core messages. The single-threaded path uses one segment, where an
 /// uncontended lock costs just two atomic instructions.
+/// Password and credential generation, updated together.
+pub(super) struct AuthState {
+    pub(super) password: Option<Vec<u8>>,
+    pub(super) generation: u64,
+}
+
 pub struct Db {
     pub(super) segs: Box<[SegLock<Segment>]>,
     pub(super) hasher: ahash::RandomState,
@@ -352,9 +462,9 @@ pub struct Db {
     pub(super) client_output_buffer_limit: AtomicUsize,
     pub(super) bind: std::sync::Mutex<String>,
     pub(super) proto_max_bulk_len: AtomicUsize,
-    pub(super) requirepass: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(super) auth: std::sync::Mutex<AuthState>,
     pub(super) requirepass_set: AtomicBool,
-    pub(super) auth_generation: AtomicU64,
+    pub(super) debug_command: AtomicBool,
     pub(super) error_replies: AtomicU64,
     pub(super) active_expire: AtomicBool,
     pub(super) active_scan_at: AtomicU64,

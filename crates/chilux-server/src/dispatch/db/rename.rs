@@ -127,7 +127,7 @@ impl Db {
         entry.set_lru(now_secs as u32);
         let (_, evicted) = match seg.insert_entry(entry, dst, expire, policy, now_secs) {
             Ok(done) => done,
-            Err(_) => return (RenameOutcome::Oom, Vec::new()),
+            Err(_) => return (RenameOutcome::Oom, acks),
         };
         let ack = seg.log(Record::Rename {
             src: src.to_vec(),
@@ -198,7 +198,7 @@ impl Db {
         entry.set_lru(now_secs as u32);
         let (_, evicted) = match dst_seg.insert_entry(entry, dst, expire, policy, now_secs) {
             Ok(done) => done,
-            Err(_) => return (RenameOutcome::Oom, Vec::new()),
+            Err(_) => return (RenameOutcome::Oom, acks),
         };
         if let Some(ack) = dst_seg.log(Record::Rename {
             src: src.to_vec(),

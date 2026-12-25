@@ -127,6 +127,17 @@ impl Table {
     /// the old value); on failure returns the entry unchanged and does not
     /// account it in memory.
     pub fn insert(&mut self, entry: Entry) -> Result<Option<Entry>, Entry> {
+        self.insert_with_overhead(entry, 0)
+    }
+
+    /// Insert while reserving `timer_overhead` bytes for a timing-wheel node
+    /// and its key copy. The caller marks those bytes as prepaid before arming
+    /// the timer, so the wheel's sync does not add them twice.
+    pub fn insert_with_overhead(
+        &mut self,
+        entry: Entry,
+        timer_overhead: usize,
+    ) -> Result<Option<Entry>, Entry> {
         let hash = entry.header().hash;
         let new_size = entry.total_len();
 
@@ -139,7 +150,13 @@ impl Table {
                 (old.total_len(), old.header().has_expire())
             };
             let new_expires = entry.header().has_expire();
+            if timer_overhead > 0 && !self.budget.try_reserve_with_overhead(0, timer_overhead) {
+                return Err(entry);
+            }
             if !self.budget.try_replace(old_size, new_size) {
+                if timer_overhead > 0 {
+                    self.budget.release_overhead(timer_overhead);
+                }
                 return Err(entry);
             }
             let old = self.slots[i].entry.replace(entry);
@@ -158,7 +175,10 @@ impl Table {
         // concurrent segment cannot push the total past the limit between a
         // check and the growth.
         let growth = self.slot_growth_for_insert();
-        if !self.budget.try_reserve_with_overhead(new_size, growth) {
+        if !self
+            .budget
+            .try_reserve_with_overhead(new_size, growth.saturating_add(timer_overhead))
+        {
             return Err(entry);
         }
         self.grow_slots();
@@ -178,6 +198,46 @@ impl Table {
             self.volatile_len += 1;
         }
         Ok(None)
+    }
+
+    /// Insert an entry whose budget cost has already been reserved by the
+    /// caller. No admission check or accounting happens here; the caller must
+    /// include this entry's bytes and slot growth in its reservation.
+    pub fn insert_prepaid(&mut self, entry: Entry) -> Option<Entry> {
+        let hash = entry.header().hash;
+        let expires = entry.header().has_expire();
+        if let Some(i) = self.probe(hash, entry.key()) {
+            let old_expires = self.slots[i]
+                .entry
+                .as_ref()
+                .expect("probe returned an occupied slot")
+                .header()
+                .has_expire();
+            let old = self.slots[i].entry.replace(entry);
+            if old_expires != expires {
+                if expires {
+                    self.volatile_len += 1;
+                } else {
+                    self.volatile_len -= 1;
+                }
+            }
+            return old;
+        }
+        self.grow_slots();
+        let mask = self.slots.len() - 1;
+        let mut i = (hash as usize) & mask;
+        while self.slots[i].entry.is_some() {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = Slot {
+            hash,
+            entry: Some(entry),
+        };
+        self.len += 1;
+        if expires {
+            self.volatile_len += 1;
+        }
+        None
     }
 
     /// Remove a key and return the old entry.

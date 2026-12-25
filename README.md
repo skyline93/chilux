@@ -86,6 +86,7 @@ accepted.
 | `--proto-max-bulk-len SIZE` | `512mb` | Largest accepted bulk string (1mb–512mb) |
 | `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` (prefer `--requirepass-file` or `CHILUX_REQUIREPASS`) |
 | `--requirepass-file PATH` | none | Read the password from a file |
+| `--enable-debug-command` | off | Allow blocking `DEBUG` subcommands such as `DEBUG SLEEP` |
 | `--slowlog-log-slower-than US` | `10000` | Slow-log threshold in microseconds; negative disables |
 | `--slowlog-max-len N` | `128` | Maximum slow-log entries |
 | `--metrics-bind ADDR` | `127.0.0.1` | Address for the Prometheus endpoint |

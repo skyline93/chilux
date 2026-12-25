@@ -146,12 +146,11 @@ impl Db {
         let now = self.now_ms();
         let now_secs = now / 1000;
         let policy = self.policy();
-        let evict_acks = self.evict_globally(policy, now_secs, self.required_bytes(hash, key, 20));
-        for evicted_ack in evict_acks {
-            wait_ack(Some(evicted_ack));
-        }
         let mut seg = self.seg(hash).write();
 
+        // Validate under the write lock: no concurrent writer can change the
+        // value between the check and the insert, so an invalid INCR never
+        // evicts unrelated keys.
         let (cur, expire) = match seg.table.get(hash, key) {
             Some(e) if !e.is_expired(now) => (
                 parse_int(e.value()).ok_or(IncrError::NotInteger)?,
@@ -164,15 +163,31 @@ impl Db {
             }
             None => (0, 0),
         };
-
         let new = cur.checked_add(delta).ok_or(IncrError::Overflow)?;
+
+        // The value is validated and cannot change; make room in other
+        // segments. `try_write` skips this locked segment, so the key we just
+        // validated cannot be evicted.
+        let evict_acks = self.evict_globally(
+            policy,
+            now_secs,
+            chilux_store::ENTRY_HEADER_LEN + key.len() + 20,
+        );
+
         let mut buf = [0u8; 20];
         let s = fmt_i64(new, &mut buf);
         let mut entry = Entry::new(hash, key, s, expire);
         entry.set_lru(now_secs as u32);
-        let (_, evicted) = seg
-            .insert_entry(entry, key, expire, policy, now_secs)
-            .map_err(|_| IncrError::Oom)?;
+        let (_, evicted) = match seg.insert_entry(entry, key, expire, policy, now_secs) {
+            Ok(done) => done,
+            Err(_) => {
+                drop(seg);
+                for ack in evict_acks {
+                    wait_ack(Some(ack));
+                }
+                return Err(IncrError::Oom);
+            }
+        };
         let ack = seg.log(Record::Set {
             key: key.to_vec(),
             value: s.to_vec(),
@@ -180,6 +195,9 @@ impl Db {
         });
         drop(seg);
         wait_ack(ack);
+        for evicted_ack in evict_acks {
+            wait_ack(Some(evicted_ack));
+        }
         if evicted > 0 {
             self.evicted_keys
                 .fetch_add(evicted as u64, Ordering::Relaxed);
