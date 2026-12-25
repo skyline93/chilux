@@ -1,0 +1,134 @@
+name: nightly
+
+# Long-running gates. Pull requests keep the fast checks from ci.yml; these run
+# on a schedule (and on demand) because they are slow or need special tooling.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  miri:
+    name: miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - name: Miri (store and timer)
+        run: cargo miri test -p chilux-store -p chilux-time
+
+  sanitizers:
+    name: sanitizers
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo test -p chilux-store -p chilux-proto --target x86_64-unknown-linux-gnu
+      - name: ThreadSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: cargo test -p chilux-store --target x86_64-unknown-linux-gnu
+
+  fuzz:
+    name: fuzz (long)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz targets
+        run: |
+          cd fuzz
+          triple=$(rustc +nightly -vV | sed -n 's/^host: //p')
+          for name in parse pipeline commands all; do
+            echo "::group::fuzz $name"
+            cargo +nightly fuzz run --target "$triple" "$name" -- -max_total_time=120 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+
+  soak:
+    name: soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build server
+        run: cargo build --release -p chilux-server
+      - name: Mixed-load soak (2 minutes)
+        run: |
+          set -euo pipefail
+          ./target/release/chilux --port 6390 --threads 1 --bind 127.0.0.1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 1
+          python3 bench/soak.py --port 6390 --rss-pid "$pid" \
+            --duration 120 --warmup 5 --output soak.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soak
+          path: soak.json
+          if-no-files-found: ignore
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install rust-audit tooling
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: cargo audit
+        run: cargo audit
+      - name: cargo deny
+        run: cargo deny check
+
+  bench:
+    name: benchmark check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      # The baseline is machine-specific and only exists after someone runs
+      # `cargo xtask bench-check --update` on a dedicated machine. Without it,
+      # report that the gate was skipped instead of silently creating one.
+      - name: Quick benchmarks vs baseline
+        run: |
+          if [ -f bench/baseline-linux-x86_64.tsv ]; then
+            cargo xtask bench-check
+          else
+            echo "bench/baseline-linux-x86_64.tsv is absent; benchmark gate skipped"
+          fi

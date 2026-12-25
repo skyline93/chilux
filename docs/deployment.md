@@ -11,6 +11,12 @@ Build the image (multi-stage, static musl binary on a `scratch` runtime):
 docker build -t chilux .
 ```
 
+The image builds dependencies with `cargo-chef`, so a source-only change reuses the
+compiled dependency layer. It runs as UID/GID `65532`, has OCI labels, and ships a
+`HEALTHCHECK` that runs `chilux --version` (the scratch image has no shell). The working
+directory is `/data`, owned by the runtime user, so persistence flags can write there.
+The toolchain comes from `rust-toolchain.toml`; the base image does not pin it separately.
+
 Start the server:
 
 ```bash
@@ -28,11 +34,15 @@ docker run --rm -p 6379:6379 -p 9100:9100 chilux \
 Notes:
 
 - The default container command binds to `0.0.0.0` so the port is reachable from the host.
+  The server prints a startup warning for any non-loopback bind; use `--requirepass` and a
+  firewall when the port is exposed to untrusted networks.
 - When enabling the Prometheus endpoint inside a container, pass `--metrics-bind 0.0.0.0`
   so the port is reachable through `-p`.
 - The build produces a binary for the build platform (`linux/amd64` or `linux/arm64`).
-  Use `docker build --platform linux/amd64` on an x86_64 host or Buildx to target another
-  architecture.
+  Use `docker buildx build --platform linux/amd64` or `--platform linux/arm64` (with QEMU
+  registered) to target another architecture. Releases publish both architectures.
+- The published amd64 binary is built with `-C target-cpu=x86-64-v3`; pass
+  `--build-arg RUSTFLAGS="-C target-cpu=x86-64-v3"` to reproduce it.
 
 ### Container + benchmark in one command
 
@@ -72,7 +82,8 @@ sudo systemctl enable --now chilux
 Edit `ExecStart` in `/etc/systemd/system/chilux.service` to adjust flags. The unit runs
 the service as a dynamic unprivileged user with filesystem and capability restrictions,
 and allows the three `io_uring_*` syscalls on top of `@system-service` for the io_uring
-backend.
+backend. Snapshots and the journal are written to `/var/lib/chilux` (`StateDirectory`),
+the only writable path; back that directory up if persistence is enabled.
 
 Check status and logs:
 
@@ -96,8 +107,9 @@ On other hosts, use the Dockerfile above. The workspace pins the Rust toolchain 
 
 ## Runtime characteristics
 
-- **Memory**: `--maxmemory` bounds accounted memory; the process also holds allocator
-  overhead and connection buffers.
+- **Memory**: `--maxmemory` is a global budget covering entry storage, slot arrays and
+  timing-wheel storage. Connection buffers and allocator bookkeeping are outside it and are
+  bounded by `--client-output-buffer-limit`, `--proto-max-bulk-len` and `--maxclients`.
 - **File descriptors**: size `LimitNOFILE` above the expected connection count (the unit
   file sets `65536`).
 - **Threads**: `--threads 0` selects the available parallelism; `--threads 1` runs a

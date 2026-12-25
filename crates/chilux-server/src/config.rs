@@ -19,6 +19,16 @@ pub struct Config {
     pub backend: Backend,
     /// Memory limit in bytes; `0` means unlimited.
     pub maxmemory: usize,
+    /// Maximum number of simultaneously connected clients.
+    pub maxclients: usize,
+    /// Disconnect a client idle for this many seconds; `0` disables the timeout.
+    pub timeout_secs: u64,
+    /// Hard limit on a client's pending output; `0` disables the limit.
+    pub client_output_buffer_limit: usize,
+    /// Largest accepted bulk string; the read buffer is sized for it.
+    pub proto_max_bulk_len: usize,
+    /// Password required from new connections; empty disables authentication.
+    pub requirepass: String,
     /// Eviction policy.
     pub maxmemory_policy: EvictionPolicy,
     /// Log commands slower than this many microseconds; a negative value disables the slow log.
@@ -55,6 +65,11 @@ impl Default for Config {
             threads: 0,
             backend: default_backend(),
             maxmemory: 0,
+            maxclients: 10_000,
+            timeout_secs: 0,
+            client_output_buffer_limit: 64 * 1024 * 1024,
+            proto_max_bulk_len: 512 * 1024 * 1024,
+            requirepass: String::new(),
             maxmemory_policy: EvictionPolicy::NoEviction,
             slowlog_threshold_us: 10_000,
             slowlog_max_len: 128,
@@ -138,6 +153,23 @@ impl Config {
                     })?;
                 }
                 "--maxmemory" => cfg.maxmemory = parse_size(&value)?,
+                "--maxclients" => cfg.maxclients = parse_usize(&flag, &value)?,
+                "--timeout" => cfg.timeout_secs = parse_u64(&flag, &value)?,
+                "--client-output-buffer-limit" => {
+                    cfg.client_output_buffer_limit = parse_size(&value)?;
+                }
+                "--proto-max-bulk-len" => {
+                    let size = parse_size(&value)?;
+                    if !(1024 * 1024..=512 * 1024 * 1024).contains(&size) {
+                        return Err(ConfigError::InvalidValue {
+                            flag,
+                            value,
+                            reason: "expected 1mb..512mb",
+                        });
+                    }
+                    cfg.proto_max_bulk_len = size;
+                }
+                "--requirepass" => cfg.requirepass = value,
                 "--maxmemory-policy" => {
                     cfg.maxmemory_policy = EvictionPolicy::from_str(&value).map_err(|_| {
                         ConfigError::InvalidValue {
@@ -174,7 +206,30 @@ impl Config {
             }
         }
 
+        if cfg.maxclients == 0 {
+            return Err(ConfigError::InvalidValue {
+                flag: "--maxclients".to_owned(),
+                value: "0".to_owned(),
+                reason: "expected a positive integer",
+            });
+        }
         Ok(cfg)
+    }
+
+    /// Network parameters derived from the limits.
+    ///
+    /// The read buffer must be able to hold one complete bulk string, otherwise a
+    /// legal large `SET` would be rejected below the value reported by
+    /// `CONFIG GET proto-max-bulk-len`.
+    pub fn net_config(&self) -> chilux_net::NetConfig {
+        chilux_net::NetConfig {
+            read_buf_max: self
+                .proto_max_bulk_len
+                .saturating_add(1024 * 1024)
+                .max(32 * 1024),
+            write_buf_max: self.client_output_buffer_limit,
+            ..chilux_net::NetConfig::default()
+        }
     }
 
     /// Effective data-plane thread count.
@@ -200,6 +255,11 @@ fn is_value_flag(flag: &str) -> bool {
             | "--threads"
             | "--backend"
             | "--maxmemory"
+            | "--maxclients"
+            | "--timeout"
+            | "--client-output-buffer-limit"
+            | "--proto-max-bulk-len"
+            | "--requirepass"
             | "--maxmemory-policy"
             | "--slowlog-log-slower-than"
             | "--slowlog-max-len"
@@ -260,6 +320,14 @@ fn parse_u16(flag: &str, value: &str) -> Result<u16, ConfigError> {
         flag: flag.to_owned(),
         value: value.to_owned(),
         reason: "expected a port number (0-65535)",
+    })
+}
+
+fn parse_u64(flag: &str, value: &str) -> Result<u64, ConfigError> {
+    value.parse().map_err(|_| ConfigError::InvalidValue {
+        flag: flag.to_owned(),
+        value: value.to_owned(),
+        reason: "expected a non-negative integer",
     })
 }
 
@@ -357,6 +425,12 @@ OPTIONS:
   --threads <N>                   Data-plane threads; 0 = automatic (P-core count on macOS), 1 = single-threaded, default 0
   --backend <mio|io_uring>        io_uring by default on Linux (falls back automatically), mio elsewhere
   --maxmemory <SIZE>              Memory limit with k/m/g suffixes; 0 = unlimited, default 0
+  --maxclients <N>                Maximum simultaneous clients, default 10000
+  --timeout <SECONDS>             Disconnect idle clients after this many seconds; 0 = disabled
+  --client-output-buffer-limit <SIZE>
+                                  Hard limit on pending replies per client; 0 = unlimited
+  --proto-max-bulk-len <SIZE>     Largest accepted bulk string (1mb..512mb), default 512mb
+  --requirepass <PASSWORD>        Require AUTH from new connections
   --maxmemory-policy <NAME>       noeviction|allkeys-lru|allkeys-random|volatile-lru|volatile-ttl|volatile-random
   --slowlog-log-slower-than <US>  Log commands slower than this many microseconds; negative disables, default 10000
   --slowlog-max-len <N>           Maximum number of slow-log entries, default 128
@@ -426,6 +500,10 @@ mod tests {
         assert_eq!(cfg.slowlog_threshold_us, 10_000);
         assert_eq!(cfg.slowlog_max_len, 128);
         assert_eq!(cfg.metrics_port, 0);
+        assert_eq!(cfg.maxclients, 10_000);
+        assert_eq!(cfg.timeout_secs, 0);
+        assert_eq!(cfg.proto_max_bulk_len, 512 * 1024 * 1024);
+        assert!(cfg.requirepass.is_empty());
         assert!(cfg.resolved_threads() >= 1);
     }
 

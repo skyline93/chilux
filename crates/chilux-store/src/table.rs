@@ -50,6 +50,9 @@ pub struct Table {
     len: usize,
     hasher: ahash::RandomState,
     budget: MemoryBudget,
+    /// Number of entries that carry an expiry, so a `volatile-*` policy can
+    /// return OOM immediately instead of scanning an all-persistent table.
+    volatile_len: usize,
     /// xorshift state used for eviction sampling.
     rand: u64,
 }
@@ -83,13 +86,19 @@ impl Table {
     /// otherwise "which shard a key routes to" and "which shard holds it" can
     /// disagree.
     pub fn with_hasher(limit: usize, hasher: ahash::RandomState) -> Self {
+        Self::with_budget(hasher, MemoryBudget::new(limit))
+    }
+
+    /// Build a table that shares `budget` with the other segments of the database.
+    pub fn with_budget(hasher: ahash::RandomState, budget: MemoryBudget) -> Self {
         let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
         let rand = hasher.hash_one(id) | 1;
         Self {
             slots: Vec::new(),
             len: 0,
             hasher,
-            budget: MemoryBudget::new(limit),
+            budget,
+            volatile_len: 0,
             rand,
         }
     }
@@ -122,25 +131,35 @@ impl Table {
         let new_size = entry.total_len();
 
         if let Some(i) = self.probe(hash, entry.key()) {
-            let old_size = self.slots[i]
-                .entry
-                .as_ref()
-                .expect("probe returned an occupied slot")
-                .total_len();
-            self.budget.release(old_size);
-            if !self.budget.try_reserve(new_size) {
-                // Roll back the accounting; the old entry stays put.
-                self.budget.try_reserve(old_size);
+            let (old_size, old_expires) = {
+                let old = self.slots[i]
+                    .entry
+                    .as_ref()
+                    .expect("probe returned an occupied slot");
+                (old.total_len(), old.header().has_expire())
+            };
+            let new_expires = entry.header().has_expire();
+            if !self.budget.try_replace(old_size, new_size) {
                 return Err(entry);
             }
             let old = self.slots[i].entry.replace(entry);
+            if old_expires != new_expires {
+                if new_expires {
+                    self.volatile_len += 1;
+                } else {
+                    self.volatile_len -= 1;
+                }
+            }
             return Ok(old);
         }
 
+        // Grow (and account the new slot array) before reserving the entry, so
+        // the admission check sees the full cost of storing this key.
+        self.grow_if_needed();
         if !self.budget.try_reserve(new_size) {
             return Err(entry);
         }
-        self.grow_if_needed();
+        let expires = entry.header().has_expire();
 
         let mask = self.slots.len() - 1;
         let mut i = (hash as usize) & mask;
@@ -152,6 +171,9 @@ impl Table {
             entry: Some(entry),
         };
         self.len += 1;
+        if expires {
+            self.volatile_len += 1;
+        }
         Ok(None)
     }
 
@@ -160,6 +182,9 @@ impl Table {
         let i = self.probe(hash, key)?;
         let removed = self.slots[i].entry.take()?;
         self.budget.release(removed.total_len());
+        if removed.header().has_expire() {
+            self.volatile_len -= 1;
+        }
         self.close_hole(i);
         self.len -= 1;
         Some(removed)
@@ -169,11 +194,20 @@ impl Table {
     pub fn set_expire(&mut self, hash: u64, key: &[u8], expire_ms: u64) -> bool {
         match self.probe(hash, key) {
             Some(i) => {
-                self.slots[i]
+                let entry = self.slots[i]
                     .entry
                     .as_mut()
-                    .expect("probe returned an occupied slot")
-                    .set_expire_ms(expire_ms);
+                    .expect("probe returned an occupied slot");
+                let had = entry.header().has_expire();
+                entry.set_expire_ms(expire_ms);
+                let has = entry.header().has_expire();
+                if had != has {
+                    if has {
+                        self.volatile_len += 1;
+                    } else {
+                        self.volatile_len -= 1;
+                    }
+                }
                 true
             }
             None => false,
@@ -212,6 +246,25 @@ impl Table {
         self.slots.len()
     }
 
+    /// Bytes the slot array will allocate on the next new-key insert.
+    ///
+    /// Admission control adds this to the entry size so eviction makes room
+    /// for the growth as well; otherwise the first insert into an empty
+    /// segment could evict only the entry's bytes and then fail on the slot
+    /// allocation.
+    pub fn slot_growth_for_insert(&self) -> usize {
+        let cap = self.slots.len();
+        let slot = core::mem::size_of::<Slot>();
+        if cap == 0 {
+            return INITIAL_CAPACITY * slot;
+        }
+        if (self.len + 1) * LOAD_DEN > cap * LOAD_NUM {
+            cap * slot
+        } else {
+            0
+        }
+    }
+
     /// Get the entry at a slot index. Used by SCAN / sampling.
     pub fn entry_at(&self, slot: usize) -> Option<&Entry> {
         self.slots.get(slot)?.entry.as_ref()
@@ -229,6 +282,11 @@ impl Table {
         samples: usize,
     ) -> Option<Entry> {
         if self.len == 0 || policy == EvictionPolicy::NoEviction || self.slots.is_empty() {
+            return None;
+        }
+        // A volatile policy with no TTL keys anywhere has no candidate; return
+        // immediately instead of scanning the whole table on every write.
+        if policy.is_volatile() && self.volatile_len == 0 {
             return None;
         }
         let cap = self.slots.len();
@@ -255,7 +313,7 @@ impl Table {
             };
         }
 
-        let now8 = now_secs as u8;
+        let now32 = now_secs as u32;
         let mut best: Option<(usize, u64)> = None;
         for _ in 0..samples {
             let i = (self.next_rand() as usize) & (cap - 1);
@@ -268,7 +326,7 @@ impl Table {
                     if policy.is_volatile() && !header.has_expire() {
                         continue;
                     }
-                    u64::from(now8.wrapping_sub(header.lru()))
+                    u64::from(now32.wrapping_sub(header.lru()))
                 }
                 EvictionPolicy::VolatileTtl => {
                     if !header.has_expire() {
@@ -328,6 +386,9 @@ impl Table {
     fn remove_at(&mut self, i: usize) -> Option<Entry> {
         let removed = self.slots[i].entry.take()?;
         self.budget.release(removed.total_len());
+        if removed.header().has_expire() {
+            self.volatile_len -= 1;
+        }
         self.close_hole(i);
         self.len -= 1;
         Some(removed)
@@ -348,9 +409,16 @@ impl Table {
         self.slots.iter().filter_map(|s| s.entry.as_ref())
     }
 
-    /// Accounted memory in bytes.
+    /// Accounted entry memory in bytes for the whole budget (not just this
+    /// table when segments share one budget). Use [`Table::slot_bytes`] for the
+    /// slot array.
     pub fn memory_used(&self) -> usize {
         self.budget.used()
+    }
+
+    /// Number of entries that carry an expiry.
+    pub fn volatile_len(&self) -> usize {
+        self.volatile_len
     }
 
     /// Memory limit; `0` means unlimited.
@@ -365,6 +433,7 @@ impl Table {
             slot.entry = None;
         }
         self.len = 0;
+        self.volatile_len = 0;
         self.budget.release(used);
     }
 
@@ -437,6 +506,8 @@ impl Table {
         let cap = self.slots.len();
         if cap == 0 {
             self.slots = vec_slots(INITIAL_CAPACITY);
+            self.budget
+                .add_overhead(self.slots.capacity() * core::mem::size_of::<Slot>());
             return;
         }
         // (len + 1) / cap > LOAD_NUM / LOAD_DEN
@@ -459,7 +530,10 @@ impl Table {
                 };
             }
         }
+        let old_bytes = self.slots.capacity() * core::mem::size_of::<Slot>();
+        let new_bytes = fresh.capacity() * core::mem::size_of::<Slot>();
         self.slots = fresh;
+        self.budget.add_overhead(new_bytes - old_bytes);
     }
 
     /// Backward shift after deletion: move later entries on the probe chain
@@ -558,7 +632,8 @@ mod tests {
 
     #[test]
     fn overwrite_can_shrink_without_tripping_budget() {
-        let mut t = Table::new(64);
+        // The limit covers the slot array (16 KiB once the table grows) too.
+        let mut t = Table::new(64 * 1024);
         t.insert(entry(&t, b"k", &[1; 20], 0)).unwrap();
         assert!(t.insert(entry(&t, b"k", b"x", 0)).is_ok());
         assert_eq!(t.memory_used(), crate::ENTRY_HEADER_LEN + 1 + 1);
@@ -711,6 +786,38 @@ mod tests {
         assert_eq!(evicted.key(), old_key);
         assert_eq!(t.len(), 99);
         assert_eq!(t.memory_used(), 99 * (crate::ENTRY_HEADER_LEN + 4 + 1));
+    }
+
+    #[test]
+    fn lru_clock_survives_past_256_seconds() {
+        // The old 8-bit clock wrapped every 256 s and made an idle entry look
+        // newer than a recently used one. With a 32-bit clock the difference is
+        // real at t=300: lru 10 is 290 s old, lru 200 is 100 s old.
+        let mut t = Table::new(0);
+        let old_key = b"old".to_vec();
+        let mut old = entry(&t, &old_key, b"v", 0);
+        old.set_lru(10);
+        t.insert(old).unwrap();
+        let mut recent = entry(&t, b"recent", b"v", 0);
+        recent.set_lru(200);
+        t.insert(recent).unwrap();
+
+        let evicted = t
+            .evict(EvictionPolicy::AllKeysLru, 300, 100_000)
+            .expect("evict");
+        assert_eq!(evicted.key(), old_key.as_slice());
+    }
+
+    #[test]
+    fn volatile_policy_without_ttl_keys_does_not_scan() {
+        // No TTLs: eviction must fail immediately instead of walking the table.
+        let mut t = Table::new(0);
+        for i in 0..100u32 {
+            t.insert(entry(&t, &i.to_be_bytes(), b"v", 0)).unwrap();
+        }
+        assert!(t.evict(EvictionPolicy::VolatileLru, 0, 100_000).is_none());
+        assert_eq!(t.len(), 100);
+        assert_eq!(t.volatile_len(), 0);
     }
 
     #[test]

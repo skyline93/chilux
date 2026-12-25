@@ -14,9 +14,9 @@
 //!
 //! The only state shared between threads is the per-segment lock inside `Db`: GET takes a
 //! read lock (parallel with other readers) and write commands take a write lock (serialized
-//! within a segment). The existence check and the write in `SETNX` span two lock
-//! acquisitions and are therefore not atomic under concurrency, matching the behavior of the
-//! segmented store.
+//! within a segment). Conditional writes check and mutate under one write lock (`SET
+//! NX/XX`, `SETNX`, `KEEPTTL`), and `RENAME` locks both segments in index order, so these
+//! commands are atomic across connections.
 //!
 //! Connections are accepted by one dedicated thread: it accepts, pushes the connection into
 //! the target worker's inbox, and raises an `EVFILT_USER` event to wake that worker out of
@@ -29,7 +29,8 @@
 //!
 //! Shutdown: the main thread waits for SIGINT/SIGTERM with `sigwait` (all threads block the
 //! signals, so they land on the main thread only), sets a global flag and wakes every worker.
-//! Workers can stay blocked in `kevent64` instead of polling the flag with a timeout.
+//! Each worker then stops accepting, drains the connection inbox, flushes in-flight replies
+//! (bounded to two seconds) and closes the connections.
 
 use std::io::{self, ErrorKind};
 use std::net::{TcpListener, ToSocketAddrs};
@@ -144,7 +145,7 @@ pub fn run(cfg: &Config, backend: Backend, db: Arc<Db>) -> io::Result<()> {
     // The database was opened by `main` (and recovered) before the listener was bound.
     let nsegs = db.segment_count();
     crate::metrics::configure(&db, cfg, evloop::backend_name(backend))?;
-    let net = NetConfig::default();
+    let net = cfg.net_config();
 
     let mut threads = Vec::with_capacity(nthreads + 1);
     let mut wakers = Vec::with_capacity(nthreads + 1);

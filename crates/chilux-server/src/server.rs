@@ -22,7 +22,7 @@ use std::net::{Shutdown, ToSocketAddrs};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 
@@ -79,9 +79,14 @@ pub struct Server {
     /// Tokens are monotonically increasing integers, so a `Vec` avoids hashing and probing
     /// on every event.
     clients: Vec<Option<Client>>,
-    next_token: usize,
+    /// Free connection slots, recycled by `close`.
+    free: Vec<Token>,
+    /// Next never-used token.
+    next_token: Token,
     /// Base for `CLIENT ID`. 0 in single-threaded mode; in shared mode each thread owns the high 32 bits.
     id_base: u64,
+    /// Next connection number within this thread (kept monotonic even when slots are reused).
+    next_id: u64,
     /// Connections handed over by the acceptor in shared mode. Arrival is signalled by `EVFILT_USER`.
     inbox: Option<Receiver<NewConn>>,
     /// Reused event snapshot, avoiding a `Vec` allocation on every poll wakeup.
@@ -106,6 +111,8 @@ struct Client {
     ctx: ConnCtx,
     /// Whether `WRITABLE` is currently registered.
     want_write: bool,
+    /// Whether `READABLE` is currently registered (withdrawn under output backpressure).
+    want_read: bool,
     /// Output-only replication mailbox after `PSYNC`.
     replica: Option<Arc<ReplicaSink>>,
 }
@@ -122,14 +129,17 @@ impl Server {
         let mut poll = evloop::new()?;
         poll.set_interest(AsRawFd::as_raw_fd(&listener), LISTENER, true, false);
 
+        let net = cfg.net_config();
         Ok(Self {
             poll,
             listener: Some(listener),
-            net: NetConfig::default(),
+            net,
             db,
             clients: Vec::new(),
+            free: Vec::new(),
             next_token: 1,
             id_base: 0,
+            next_id: 1,
             inbox: None,
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
@@ -154,8 +164,10 @@ impl Server {
             net,
             db,
             clients: Vec::new(),
+            free: Vec::new(),
             next_token: 1,
             id_base,
+            next_id: 1,
             inbox: Some(inbox),
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
@@ -198,13 +210,17 @@ impl Server {
             self.db.drain_local_stats();
             self.db.expire_tick();
 
-            let timeout = if self.db.expires_count() > 0 {
-                Some(Duration::from_millis(50))
-            } else if spins_left > 0 {
+            let mut timeout = self.db.expire_poll_timeout();
+            if self.idle_limit().is_some() && !self.clients.is_empty() {
+                // Sweep idle clients about once a second.
+                let tick = Duration::from_secs(1);
+                timeout = Some(timeout.map_or(tick, |t| t.min(tick)));
+            }
+            let timeout = timeout.or(if spins_left > 0 {
                 Some(Duration::ZERO)
             } else {
                 self.idle_timeout
-            };
+            });
             self.poll.poll(timeout)?;
 
             self.ready.clear();
@@ -218,6 +234,9 @@ impl Server {
                     .push((event.token(), event.is_readable(), event.is_writable()));
             }
             if quit {
+                // Stop accepting, take any connections already handed over,
+                // flush in-flight replies, then close.
+                self.shutdown_drain();
                 return Ok(());
             }
 
@@ -234,6 +253,7 @@ impl Server {
                     _ => self.on_event(token, readable, writable),
                 }
             }
+            self.sweep_idle();
             // Just finished a batch; the next one is likely already in the kernel queue, so poll with zero timeout for a few more rounds.
             spins_left = self.spin_rounds;
         }
@@ -257,17 +277,36 @@ impl Server {
             return;
         }
 
+        let blocked = self
+            .clients
+            .get(token as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.conn.over_high_water());
+
         if writable && !self.flush(token) {
             self.close(token);
             return;
         }
 
-        if readable && !self.read_and_dispatch(token) {
+        // Pause reading while the client is not draining its replies.
+        if readable && !blocked && !self.read_and_dispatch(token) {
             self.close(token);
             return;
         }
 
         if !self.flush(token) {
+            self.close(token);
+            return;
+        }
+
+        // Past the hard output limit even after flushing: the client is not
+        // keeping up, so drop the connection instead of buffering without bound.
+        if self
+            .clients
+            .get(token as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.conn.over_output_limit())
+        {
             self.close(token);
             return;
         }
@@ -300,7 +339,9 @@ impl Server {
                     if self.net.tcp_nodelay {
                         let _ = stream.set_nodelay(true);
                     }
-                    self.attach(stream, 0, peer.to_string(), local);
+                    if !self.attach(stream, 0, peer.to_string(), local) {
+                        continue;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -311,18 +352,39 @@ impl Server {
     }
 
     /// Attach a connection to this thread's event loop. `id == 0` means use the thread's own connection number.
-    fn attach(&mut self, stream: TcpStream, id: u64, peer: String, local: String) {
-        let token = self.next_token as Token;
-        self.next_token += 1;
+    ///
+    /// Returns `false` when the connection was rejected (`maxclients`) or no
+    /// token is available; the stream is already shut down in that case.
+    fn attach(&mut self, stream: TcpStream, id: u64, peer: String, local: String) -> bool {
+        if !self.db.try_connection_opened() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return false;
+        }
+        let token = match self.free.pop() {
+            Some(token) => token,
+            None => {
+                let token = self.next_token;
+                let Some(next) = token.checked_add(1) else {
+                    self.db.connection_closed();
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return false;
+                };
+                self.next_token = next;
+                token
+            }
+        };
         self.poll
             .set_interest(AsRawFd::as_raw_fd(&stream), token, true, false);
 
         let id = if id == 0 {
-            self.id_base + u64::from(token)
+            let id = self.id_base + self.next_id;
+            self.next_id += 1;
+            id
         } else {
             id
         };
-        let ctx = ConnCtx::new(id, peer, local);
+        let mut ctx = ConnCtx::new(id, peer, local);
+        ctx.fd = AsRawFd::as_raw_fd(&stream);
         if self.clients.len() <= token as usize {
             self.clients.resize_with(token as usize + 1, || None);
         }
@@ -331,9 +393,10 @@ impl Server {
             conn: Conn::new(&self.net),
             ctx,
             want_write: false,
+            want_read: true,
             replica: None,
         });
-        self.db.connection_opened();
+        true
     }
 
     /// Drain the socket. Returning `false` means the connection should be closed.
@@ -353,6 +416,7 @@ impl Server {
             return true;
         };
 
+        client.ctx.last_active = Instant::now();
         let mut input = 0usize;
         loop {
             match client.conn.read_from(&mut client.stream) {
@@ -404,9 +468,16 @@ impl Server {
             return true;
         }
 
+        client.ctx.rbuf_len = client.conn.read_len();
+        client.ctx.rbuf_cap = client.conn.read_capacity();
+        client.ctx.wbuf_len = client.conn.output_len();
+        client.ctx.wbuf_cap = client.conn.output_capacity();
         let (buf, wbuf) = client.conn.split();
-        let (off, ok) = process_buffer(&self.db, &mut client.ctx, buf, wbuf);
+        let (off, ok) =
+            process_buffer(&self.db, &mut client.ctx, buf, wbuf, self.net.write_buf_max);
         client.conn.consume(off);
+        client.ctx.wbuf_len = client.conn.output_len();
+        client.ctx.wbuf_cap = client.conn.output_capacity();
         let psync = client.ctx.psync.take();
         if let Some(req) = psync {
             self.start_replica(token, req);
@@ -497,17 +568,21 @@ impl Server {
     }
 
     /// Register `WRITABLE` while the write buffer has data left and withdraw it once drained, avoiding spurious wakeups.
+    /// Reading is withdrawn while the write buffer is over its high-water mark, so a slow consumer applies pressure to
+    /// its own connection instead of growing memory without bound.
     fn update_interest(&mut self, token: Token) {
         let Some(Some(client)) = self.clients.get_mut(token as usize) else {
             return;
         };
-        let want = client.conn.backlog() > 0;
-        if want == client.want_write {
+        let want_write = client.conn.backlog() > 0;
+        let want_read = !client.conn.over_high_water();
+        if want_write == client.want_write && want_read == client.want_read {
             return;
         }
         let fd = AsRawFd::as_raw_fd(&client.stream);
-        self.poll.set_interest(fd, token, true, want);
-        client.want_write = want;
+        self.poll.set_interest(fd, token, want_read, want_write);
+        client.want_write = want_write;
+        client.want_read = want_read;
     }
 
     /// Best-effort send of any remaining replies, then close the connection.
@@ -519,6 +594,63 @@ impl Server {
             self.db.connection_closed();
             let _ = client.conn.flush_to(&mut client.stream);
             let _ = client.stream.shutdown(Shutdown::Both);
+            self.free.push(token);
+        }
+    }
+
+    /// Disconnect clients that have been idle longer than `--timeout`.
+    fn idle_limit(&self) -> Option<Duration> {
+        let secs = self.db.timeout_secs();
+        (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
+    fn sweep_idle(&mut self) {
+        let Some(limit) = self.idle_limit() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut stale = Vec::new();
+        for (index, client) in self.clients.iter().enumerate() {
+            if let Some(client) = client {
+                if now.duration_since(client.ctx.last_active) >= limit {
+                    stale.push(index as Token);
+                }
+            }
+        }
+        for token in stale {
+            self.close(token);
+        }
+    }
+
+    /// Graceful shutdown: take connections already handed over, give in-flight
+    /// replies up to two seconds to drain, then close everything.
+    fn shutdown_drain(&mut self) {
+        self.drain_inbox();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut pending = false;
+            for token in 1..self.clients.len() {
+                let token = token as Token;
+                if self.clients[token as usize].is_none() {
+                    continue;
+                }
+                if !self.flush(token) {
+                    continue;
+                }
+                if self.clients[token as usize]
+                    .as_ref()
+                    .is_some_and(|client| client.conn.backlog() > 0)
+                {
+                    pending = true;
+                }
+            }
+            if !pending || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for token in 1..self.clients.len() {
+            self.close(token as Token);
         }
     }
 }

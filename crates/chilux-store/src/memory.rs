@@ -1,71 +1,161 @@
-/// Memory budget accounting for a single shard.
-///
-/// Every entry allocation/free must add and subtract through here so that
-/// `INFO memory` and eviction logic see trustworthy numbers. This is a **plain
-/// struct, not an atomic type**: each shard is exclusively owned by one thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+//! Memory accounting shared by every segment of one database.
+//!
+//! When a database is segmented (the shared data plane), all segments must draw
+//! from **one** budget: a per-segment split lets a skewed key distribution fill
+//! one segment while the others sit idle, and it makes the reported total depend
+//! on how the keys happened to hash. The counters here are therefore shared
+//! behind `Arc<AtomicUsize>` and updated with plain atomic adds; the reserved
+//! size is checked against the limit with an add-then-rollback sequence, which
+//! keeps the fast path to one atomic read-modify-write.
+//!
+//! Two counters are kept apart:
+//!
+//! - `used` is the bytes of live entry allocations (header + key + value);
+//! - `overhead` is the slot arrays and timing-wheel storage, which live as long
+//!   as the segment does and must be part of the same limit.
+//!
+//! Admission checks `used + overhead + new`. A single-threaded table creates its
+//! own budget, so the accounting behaves exactly as before there.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Shared memory accounting for one database.
+#[derive(Debug, Clone)]
 pub struct MemoryBudget {
-    limit: usize,
-    used: usize,
+    limit: Arc<AtomicUsize>,
+    used: Arc<AtomicUsize>,
+    overhead: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
 }
 
 impl MemoryBudget {
     /// `limit == 0` means unlimited.
-    pub const fn new(limit: usize) -> Self {
-        Self { limit, used: 0 }
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: Arc::new(AtomicUsize::new(limit)),
+            used: Arc::new(AtomicUsize::new(0)),
+            overhead: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// Budget limit; `0` means unlimited.
-    pub const fn limit(&self) -> usize {
-        self.limit
+    pub fn limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
     }
 
     /// Change the limit at runtime (CONFIG SET maxmemory). `0` means unlimited.
-    pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.note_peak();
     }
 
-    /// Bytes currently used.
-    pub const fn used(&self) -> usize {
-        self.used
+    /// Bytes of live entries currently accounted.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of slot arrays, timing-wheel nodes and timer key copies.
+    pub fn overhead(&self) -> usize {
+        self.overhead.load(Ordering::Relaxed)
+    }
+
+    /// Total accounted bytes (`used + overhead`).
+    pub fn total(&self) -> usize {
+        self.used()
+            .saturating_add(self.overhead.load(Ordering::Relaxed))
+    }
+
+    /// Highest total ever observed, updated on every reservation.
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
     }
 
     /// Whether a limit is set.
-    pub const fn is_limited(&self) -> bool {
-        self.limit != 0
+    pub fn is_limited(&self) -> bool {
+        self.limit() != 0
     }
 
     /// Bytes still available; returns `usize::MAX` when unlimited.
-    pub const fn remaining(&self) -> usize {
-        if self.limit == 0 {
+    pub fn remaining(&self) -> usize {
+        let limit = self.limit();
+        if limit == 0 {
             usize::MAX
         } else {
-            self.limit.saturating_sub(self.used)
+            limit.saturating_sub(self.total())
         }
     }
 
     /// Account a reservation. Returns `false` when over the limit; the caller
     /// decides whether to evict or return OOM.
-    pub fn try_reserve(&mut self, bytes: usize) -> bool {
-        if self.is_limited() && self.used.saturating_add(bytes) > self.limit {
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        let limit = self.limit();
+        let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if limit != 0 && used.saturating_add(self.overhead.load(Ordering::Relaxed)) > limit {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
             return false;
         }
-        self.used += bytes;
+        self.note_peak();
         true
+    }
+
+    /// Account replacing an entry of `old` bytes with one of `new` bytes.
+    ///
+    /// The delta is one atomic operation, so a shrink cannot be observed as
+    /// free space and stolen by another thread before the old entry is
+    /// accounted back.
+    pub fn try_replace(&self, old: usize, new: usize) -> bool {
+        if new <= old {
+            self.release(old - new);
+            true
+        } else {
+            self.try_reserve(new - old)
+        }
     }
 
     /// Account a release. The caller must not release without a matching
     /// reservation; this saturates to avoid underflow.
-    pub fn release(&mut self, bytes: usize) {
-        self.used = self.used.saturating_sub(bytes);
+    pub fn release(&self, bytes: usize) {
+        subtract_saturating(&self.used, bytes);
+    }
+
+    /// Add to the non-entry (slot and timing-wheel) accounting.
+    pub fn add_overhead(&self, bytes: usize) {
+        self.overhead.fetch_add(bytes, Ordering::Relaxed);
+        self.note_peak();
+    }
+
+    /// Subtract from the non-entry accounting.
+    pub fn release_overhead(&self, bytes: usize) {
+        subtract_saturating(&self.overhead, bytes);
     }
 
     /// How many bytes are still missing to fit `bytes` (0 when within the limit).
     pub fn deficit(&self, bytes: usize) -> usize {
-        if !self.is_limited() {
+        let limit = self.limit();
+        if limit == 0 {
             return 0;
         }
-        self.used.saturating_add(bytes).saturating_sub(self.limit)
+        self.total().saturating_add(bytes).saturating_sub(limit)
+    }
+
+    fn note_peak(&self) {
+        let total = self.total();
+        self.peak.fetch_max(total, Ordering::Relaxed);
+    }
+}
+
+/// Subtract without underflowing, using a CAS loop (the atomic fetch-update
+/// helper is newer than the workspace MSRV).
+fn subtract_saturating(counter: &AtomicUsize, bytes: usize) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_sub(bytes);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(seen) => current = seen,
+        }
     }
 }
 
@@ -75,7 +165,7 @@ mod tests {
 
     #[test]
     fn unlimited_always_accepts() {
-        let mut b = MemoryBudget::new(0);
+        let b = MemoryBudget::new(0);
         assert!(b.try_reserve(usize::MAX / 2));
         assert_eq!(b.remaining(), usize::MAX);
         assert!(!b.is_limited());
@@ -83,7 +173,7 @@ mod tests {
 
     #[test]
     fn limit_is_enforced_at_the_boundary() {
-        let mut b = MemoryBudget::new(100);
+        let b = MemoryBudget::new(100);
         assert!(b.try_reserve(60));
         assert!(b.try_reserve(40));
         assert!(!b.try_reserve(1));
@@ -93,16 +183,46 @@ mod tests {
 
     #[test]
     fn release_never_underflows() {
-        let mut b = MemoryBudget::new(100);
+        let b = MemoryBudget::new(100);
         b.release(10);
         assert_eq!(b.used(), 0);
     }
 
     #[test]
+    fn overhead_counts_against_the_limit() {
+        let b = MemoryBudget::new(100);
+        b.add_overhead(70);
+        assert!(!b.try_reserve(31));
+        assert!(b.try_reserve(30));
+        assert_eq!(b.total(), 100);
+        b.release_overhead(70);
+        assert!(b.try_reserve(70));
+    }
+
+    #[test]
+    fn clones_share_one_budget() {
+        let a = MemoryBudget::new(100);
+        let b = a.clone();
+        assert!(a.try_reserve(80));
+        assert!(!b.try_reserve(30));
+        assert_eq!(b.used(), 80);
+    }
+
+    #[test]
     fn deficit_reports_the_gap() {
-        let mut b = MemoryBudget::new(100);
-        b.try_reserve(90);
+        let b = MemoryBudget::new(100);
+        assert!(b.try_reserve(90));
         assert_eq!(b.deficit(30), 20);
         assert_eq!(b.deficit(5), 0);
+    }
+
+    #[test]
+    fn peak_tracks_the_high_water_mark() {
+        let b = MemoryBudget::new(0);
+        assert!(b.try_reserve(40));
+        assert!(b.try_reserve(40));
+        b.release(40);
+        assert_eq!(b.peak(), 80);
+        assert_eq!(b.total(), 40);
     }
 }

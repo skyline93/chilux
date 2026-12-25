@@ -9,7 +9,7 @@ use core::fmt;
 use core::ptr::NonNull;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::slice;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Fixed byte size of the entry header.
 ///
@@ -63,16 +63,20 @@ pub struct EntryHeader {
     pub key_len: u16,
     /// Flag bits; see [`flags`].
     pub flags: u8,
-    /// 8-bit access recency used by sampled LRU.
+    /// Explicit padding keeping `lru` 4-byte aligned within the 32-byte header.
+    pub _pad: [u8; 1],
+    /// Access recency used by sampled LRU, in seconds since process start.
+    ///
+    /// A 32-bit second counter wraps after 136 years, so an entry idle for a
+    /// long time can no longer look newer than one used just now (the previous
+    /// 8-bit counter wrapped every 256 seconds and degraded LRU toward random
+    /// eviction).
     ///
     /// The read path updates it under a shared lock, so it must be atomic; it is
     /// read only before allocation and during eviction sampling.
-    pub lru: AtomicU8,
+    pub lru: AtomicU32,
     /// Timing-wheel node handle; [`NO_TIMER`] when no timer is attached.
     pub timer: u32,
-    /// Explicit padding to 32 bytes, avoiding compiler-inserted, uncontrolled
-    /// padding.
-    pub _pad: [u8; 4],
 }
 
 // The layout is a public contract (entries are written directly into the
@@ -88,9 +92,9 @@ impl EntryHeader {
             key_len,
             val_len,
             flags: flags::INLINE_VALUE | flags::KEY_INLINE,
-            lru: AtomicU8::new(0),
+            lru: AtomicU32::new(0),
             timer: NO_TIMER,
-            _pad: [0; 4],
+            _pad: [0; 1],
         }
     }
 
@@ -114,14 +118,14 @@ impl EntryHeader {
         ENTRY_HEADER_LEN + self.key_len as usize + self.val_len as usize
     }
 
-    /// Low 8 bits of the last-access time in seconds, used by sampled LRU.
-    pub fn lru(&self) -> u8 {
+    /// Last-access time in seconds since process start, used by sampled LRU.
+    pub fn lru(&self) -> u32 {
         self.lru.load(Ordering::Relaxed)
     }
 
     /// Update the access time. The read path holds a shared lock, so this is an
     /// atomic store.
-    pub fn touch_lru(&self, now_secs: u8) {
+    pub fn touch_lru(&self, now_secs: u32) {
         self.lru.store(now_secs, Ordering::Relaxed);
     }
 }
@@ -253,14 +257,14 @@ impl Entry {
         }
     }
 
-    /// Set the LRU timestamp (low 8 bits of the seconds); called only while the
-    /// entry is not yet shared.
-    pub fn set_lru(&mut self, now_secs: u8) {
+    /// Set the LRU timestamp in seconds; called only while the entry is not yet
+    /// shared.
+    pub fn set_lru(&mut self, now_secs: u32) {
         self.header().lru.store(now_secs, Ordering::Relaxed);
     }
 
     /// Update the access time on the read path.
-    pub fn touch_lru(&self, now_secs: u8) {
+    pub fn touch_lru(&self, now_secs: u32) {
         self.header().touch_lru(now_secs);
     }
 }

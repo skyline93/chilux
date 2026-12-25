@@ -81,6 +81,19 @@ impl<T> SegLock<T> {
         }
     }
 
+    /// Try to acquire the write lock without spinning.
+    ///
+    /// Cross-segment eviction uses this: it must never block while another
+    /// segment lock is held, or two writers evicting from each other's segments
+    /// could deadlock.
+    #[inline]
+    pub fn try_write(&self) -> Option<WriteGuard<'_, T>> {
+        self.state
+            .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| WriteGuard { lock: self })
+    }
+
     /// Read the inner value; for single-threaded paths and tests only (the
     /// caller must ensure there is no concurrency).
     ///

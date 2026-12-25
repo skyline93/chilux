@@ -40,7 +40,13 @@ struct BatchItem<'a> {
 /// Parsing has no side effects, so parsing ahead is safe; the payoff is that key memory
 /// latency overlaps across 16 commands instead of being awaited one by one, which hides
 /// almost all of the random-access latency on cold keys.
-pub fn process_buffer(db: &Db, ctx: &mut ConnCtx, buf: &[u8], wbuf: &mut Vec<u8>) -> (usize, bool) {
+pub fn process_buffer(
+    db: &Db,
+    ctx: &mut ConnCtx,
+    buf: &[u8],
+    wbuf: &mut Vec<u8>,
+    write_limit: usize,
+) -> (usize, bool) {
     let version = ctx.version;
     let slow_threshold_us = db.slowlog_threshold_us();
     let mut off = 0usize;
@@ -85,20 +91,33 @@ pub fn process_buffer(db: &Db, ctx: &mut ConnCtx, buf: &[u8], wbuf: &mut Vec<u8>
         }
 
         // Third pass: dispatch in order so replies match the request order.
+        //
+        // The slow-log clock is read once before the batch and once after each
+        // command: each interval then measures one command plus the loop's own
+        // overhead (nanoseconds against a microsecond threshold), halving the
+        // clock reads compared with timing both ends of every command.
         let mut executed = 0u64;
+        let mut last_tick = (slow_threshold_us >= 0).then(Instant::now);
         for slot in &mut batch[..n] {
             let Some(item) = slot.take() else { break };
-            // Timing costs two clock reads per command, so it is only taken when the slow log
-            // is enabled.
-            let started = (slow_threshold_us >= 0).then(Instant::now);
             let mut w = Writer::new(&mut *wbuf, version);
-            dispatch(db, &item.cmd, &mut w, ctx);
+            dispatch(db, &item.cmd, &mut w, ctx, item.hash);
             executed += 1;
-            if let Some(started) = started {
-                let elapsed_us = started.elapsed().as_micros() as u64;
+            if let Some(prev) = last_tick.as_mut() {
+                let now = Instant::now();
+                let elapsed_us = now.duration_since(*prev).as_micros() as u64;
+                *prev = now;
                 if elapsed_us as i64 >= slow_threshold_us {
                     db.record_slow(elapsed_us, &item.cmd, ctx);
                 }
+            }
+            // A reply that already reached the hard output limit: stop parsing
+            // and let the backend flush, then close.
+            let over = write_limit != 0 && w.len() >= write_limit;
+            let errors = w.errors();
+            db.add_error_replies(errors as u64);
+            if over {
+                ctx.closing = true;
             }
             if ctx.closing {
                 break;

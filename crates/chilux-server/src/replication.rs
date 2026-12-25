@@ -760,7 +760,12 @@ fn connect_and_sync(
                     Ok(Some((cmd, used))) => {
                         let mut reply = Vec::new();
                         let mut w = Writer::new(&mut reply, RespVersion::V2);
-                        dispatch(db, &cmd, &mut w, &mut ctx);
+                        let hash = if cmd.len() >= 2 {
+                            db.hash(cmd.get(1).expect("len >= 2"))
+                        } else {
+                            0
+                        };
+                        dispatch(db, &cmd, &mut w, &mut ctx, hash);
                         Ok(Some(used))
                     }
                     Ok(None) => Ok(None),

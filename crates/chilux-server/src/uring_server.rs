@@ -215,7 +215,7 @@ impl Server {
         listener.set_nonblocking(true)?;
 
         let waker = uring::Waker::new()?;
-        Self::create(Some(listener), db, NetConfig::default(), 0, None, waker)
+        Self::create(Some(listener), db, cfg.net_config(), 0, None, waker)
     }
 
     /// Shared mode: the data plane is shared with the other threads and connections are delivered by the acceptor thread.
@@ -313,6 +313,7 @@ impl Server {
             if self.woke {
                 self.woke = false;
                 if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    self.shutdown_drain()?;
                     return Ok(());
                 }
             }
@@ -332,7 +333,10 @@ impl Server {
                 OP_RECV => returned |= self.on_recv(idx, result, flags),
                 OP_SEND => self.on_send(idx, result),
                 OP_WAKE => self.on_wake(),
-                OP_TIMER => self.timer_armed = false,
+                OP_TIMER => {
+                    self.timer_armed = false;
+                    self.sweep_idle();
+                }
                 _ => {}
             }
         }
@@ -361,10 +365,25 @@ impl Server {
     }
 
     fn arm_timer(&mut self) {
-        if self.timer_armed || self.db.expires_count() == 0 {
+        if self.timer_armed {
             return;
         }
+        // Wake at the real next expiry; when an idle timeout is configured, a
+        // one-second tick is enough to sweep idle clients.
+        let ttl = self.db.expire_poll_timeout();
+        let idle = (self.db.timeout_secs() > 0 && self.clients.iter().any(Option::is_some))
+            .then(|| Duration::from_secs(1));
+        let delay = match (ttl, idle) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(delay) = delay else {
+            return;
+        };
         // The timer only reads this Timespec until its completion returns; `timer_spec` is not rewritten meanwhile.
+        self.timer_spec = types::Timespec::from(delay);
         let spec: *const types::Timespec = std::ptr::from_ref(&self.timer_spec);
         let entry = opcode::Timeout::new(spec)
             .build()
@@ -447,6 +466,10 @@ impl Server {
         peer: String,
         local: String,
     ) -> io::Result<()> {
+        if !self.db.try_connection_opened() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(());
+        }
         let idx = match self.free.pop() {
             Some(idx) => idx,
             None => {
@@ -462,11 +485,13 @@ impl Server {
             id
         };
         let fd = stream.as_raw_fd();
+        let mut ctx = ConnCtx::new(id, peer, local);
+        ctx.fd = fd;
         self.clients[idx] = Some(Client {
             stream,
             fd,
             conn: Conn::new(&self.net),
-            ctx: ConnCtx::new(id, peer, local),
+            ctx,
             out: Vec::new(),
             send_off: 0,
             send_inflight: false,
@@ -475,7 +500,6 @@ impl Server {
             rd_shutdown: false,
             replica: None,
         });
-        self.db.connection_opened();
         self.maybe_arm_recv(idx);
         Ok(())
     }
@@ -484,7 +508,7 @@ impl Server {
         let Some(client) = self.clients.get(idx).and_then(Option::as_ref) else {
             return;
         };
-        if client.recv_armed || client.closing {
+        if client.recv_armed || client.closing || client.conn.over_high_water() {
             return;
         }
         let fd = client.fd;
@@ -579,10 +603,21 @@ impl Server {
                 client.conn.consume(len);
                 return;
             }
+            client.ctx.last_active = Instant::now();
+            client.ctx.rbuf_len = client.conn.read_len();
+            client.ctx.rbuf_cap = client.conn.read_capacity();
+            client.ctx.wbuf_len = client.conn.output_len();
+            client.ctx.wbuf_cap = client.conn.output_capacity();
             let (buf, wbuf) = client.conn.split();
-            let (off, ok) = process_buffer(&self.db, &mut client.ctx, buf, wbuf);
+            let (off, ok) =
+                process_buffer(&self.db, &mut client.ctx, buf, wbuf, self.net.write_buf_max);
             client.conn.consume(off);
-            (ok, client.ctx.psync.take())
+            client.ctx.wbuf_len = client.conn.output_len();
+            client.ctx.wbuf_cap = client.conn.output_capacity();
+            (
+                ok && !client.conn.over_output_limit(),
+                client.ctx.psync.take(),
+            )
         };
         if !ok {
             if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
@@ -729,6 +764,9 @@ impl Server {
         self.mark_close_after_drain(idx);
         self.maybe_send(idx);
         self.maybe_finish_close(idx);
+        // Draining the output buffer may lift the backpressure that kept recv
+        // unarmed.
+        self.maybe_arm_recv(idx);
     }
 
     /// Close state machine: reclaim the pending recv first, then release the slot.
@@ -763,6 +801,71 @@ impl Server {
             let _ = client.stream.shutdown(Shutdown::Both);
             self.free.push(idx);
         }
+    }
+
+    /// Close connections idle for longer than `--timeout`.
+    fn sweep_idle(&mut self) {
+        let secs = self.db.timeout_secs();
+        if secs == 0 {
+            return;
+        }
+        let limit = Duration::from_secs(secs);
+        let now = Instant::now();
+        let stale: Vec<usize> = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, client)| {
+                client
+                    .as_ref()
+                    .filter(|c| now.duration_since(c.ctx.last_active) >= limit)
+                    .map(|_| idx)
+            })
+            .collect();
+        for idx in stale {
+            if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                client.closing = true;
+            }
+            self.maybe_send(idx);
+            self.maybe_finish_close(idx);
+        }
+    }
+
+    /// Graceful shutdown: stop reading, give queued sends up to two seconds to
+    /// complete, then close every connection.
+    fn shutdown_drain(&mut self) -> io::Result<()> {
+        for idx in 0..self.clients.len() {
+            if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+                client.closing = true;
+            }
+            self.maybe_send(idx);
+            self.maybe_finish_close(idx);
+        }
+        // Bound the wait even when a send never completes.
+        self.timer_spec = types::Timespec::from(Duration::from_secs(2));
+        let spec: *const types::Timespec = std::ptr::from_ref(&self.timer_spec);
+        self.timer_armed = true;
+        self.ring.push(
+            opcode::Timeout::new(spec)
+                .build()
+                .user_data(ud(OP_TIMER, 0)),
+        );
+        loop {
+            let busy = self
+                .clients
+                .iter()
+                .flatten()
+                .any(|client| client.send_inflight || client.conn.backlog() > 0);
+            if !busy || !self.timer_armed {
+                break;
+            }
+            self.ring.wait_one()?;
+            self.wait_batch();
+        }
+        for idx in 0..self.clients.len() {
+            self.close(idx);
+        }
+        Ok(())
     }
 }
 

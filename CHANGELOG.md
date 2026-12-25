@@ -19,6 +19,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   directory, snapshot, journal and master address.
 - Crash-consistency and replication checks under `tests/persistence/`.
 
+### Fixed
+
+- `SET NX/XX`, `SETNX` and `KEEPTTL` are now atomic: the condition, TTL
+  inheritance and insert happen under one segment write lock.
+- `RENAME`/`RENAMENX` lock both segments in index order, so readers never observe
+  both keys and a concurrent write to the source is not deleted.
+- `maxmemory` is a single global budget instead of `limit / segments`; it counts
+  slot arrays and timing-wheel storage, and cross-segment eviction makes room
+  when the target segment is empty.
+- The LRU clock is 32-bit seconds instead of an 8-bit counter that wrapped every
+  256 seconds and degraded eviction toward random.
+- `SCAN` uses a reverse-binary cursor, so keys present for the whole scan survive
+  table growth.
+- Added `maxclients`, idle `--timeout`, per-client output-buffer limits and
+  high-water backpressure; connections remember their slots instead of leaking
+  them.
+- `--proto-max-bulk-len` sizes the read buffer, so legal values above 16 MiB no
+  longer fail with "too big request".
+- `CONFIG`/`INFO`/`CLIENT INFO` report effective values; unsupported `CONFIG SET`
+  parameters return an error; `--requirepass`/`AUTH` are implemented.
+- SIGINT/SIGTERM stop accepting, drain the inbox, flush in-flight replies and then
+  close connections.
+- The metrics endpoint serves scrapers concurrently and supports `HEAD` and
+  keep-alive.
+- Slowly varying rates and the memory peak are sampled without unsynchronized
+  shared updates; macOS reports current RSS instead of peak RSS.
+- TTL polling wakes at the next real deadline instead of every 50 ms per worker.
+- Linux worker affinity reads the cgroup CPU set and no longer ignores failures.
+
+### Changed
+
+- Release images are built for `linux/amd64` and `linux/arm64`, gated on the CI
+  check job, with checksums, keyless signatures, an SBOM and build provenance.
+- The Docker build caches dependencies with cargo-chef, runs as non-root, and adds
+  OCI labels and a health check.
+- The nightly workflow adds Miri, sanitizers, longer fuzzing, the soak test,
+  `cargo audit`, `cargo deny` and the benchmark check.
+
 ## [0.1.0] - 2026-12-22
 
 Initial release.

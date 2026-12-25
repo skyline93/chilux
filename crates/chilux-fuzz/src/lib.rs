@@ -91,7 +91,7 @@ pub fn pipeline_bytes(data: &[u8], sharded: bool) {
             src_off += take;
         }
         out.clear();
-        let (consumed, ok) = process_buffer(&db, &mut ctx, &pending, &mut out);
+        let (consumed, ok) = process_buffer(&db, &mut ctx, &pending, &mut out, 0);
         assert!(
             consumed <= pending.len(),
             "pipeline consumed past the buffer"
@@ -137,7 +137,12 @@ pub fn walk_commands(data: &[u8], sharded: bool) {
         let cmd = Command::from_parts(args.iter().map(Vec::as_slice).collect());
         let mut out = Vec::new();
         let mut w = Writer::new(&mut out, ctx.version);
-        dispatch(&db, &cmd, &mut w, &mut ctx);
+        let hash = if cmd.len() >= 2 {
+            db.hash(cmd.get(1).expect("len >= 2"))
+        } else {
+            0
+        };
+        dispatch(&db, &cmd, &mut w, &mut ctx, hash);
         check_invariants(&db);
         if ctx.closing {
             break;

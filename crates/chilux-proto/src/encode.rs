@@ -13,6 +13,7 @@ use crate::RespVersion;
 pub struct Writer<'a> {
     buf: &'a mut Vec<u8>,
     version: RespVersion,
+    errors: usize,
 }
 
 const CRLF: &[u8] = b"\r\n";
@@ -20,7 +21,11 @@ const CRLF: &[u8] = b"\r\n";
 impl<'a> Writer<'a> {
     /// Bind to a connection write buffer and protocol version.
     pub fn new(buf: &'a mut Vec<u8>, version: RespVersion) -> Self {
-        Self { buf, version }
+        Self {
+            buf,
+            version,
+            errors: 0,
+        }
     }
 
     /// Current protocol version.
@@ -44,6 +49,11 @@ impl<'a> Writer<'a> {
         self.buf.is_empty()
     }
 
+    /// Number of error replies written through this writer.
+    pub fn errors(&self) -> usize {
+        self.errors
+    }
+
     /// `+OK`
     pub fn ok(&mut self) {
         self.simple(b"OK");
@@ -51,6 +61,7 @@ impl<'a> Writer<'a> {
 
     /// An error in the `-ERR ...` style; `msg` carries no prefix.
     pub fn error(&mut self, msg: &[u8]) {
+        self.errors += 1;
         self.buf.push(b'-');
         self.buf.extend_from_slice(msg);
         self.buf.extend_from_slice(CRLF);

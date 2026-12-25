@@ -118,9 +118,12 @@ Benchmark builds may add:
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-`target-cpu=native` is typically worth 5–15% but produces a non-portable binary. Published
-binaries use `-C target-cpu=x86-64-v3`; the report must state which was used. The Redis
-baseline build must also be documented (distribution package or a pinned source build).
+`target-cpu=native` is typically worth 5–15% but produces a non-portable binary. The
+published `x86_64-linux-musl` binaries are built with `-C target-cpu=x86-64-v3` (passed as
+`RUSTFLAGS` to the Docker build); the `aarch64-linux-musl` binaries use the default target
+because there is no equivalent portable baseline. The report must state which flags were
+used. The Redis baseline build must also be documented (distribution package or a pinned
+source build).
 
 ## 5. Running the matrix
 

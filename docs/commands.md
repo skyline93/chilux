@@ -12,10 +12,10 @@ continue to work.
 | `ECHO message` | Return `message`. |
 | `QUIT` | Reply `OK` and close the connection. |
 | `HELLO [version] [SETNAME name]` | Switch protocol (`2` or `3`) and return server information. |
-| `AUTH [user] password` | Accepted for single-user compatibility; v0.1 has no password-configured mode. |
+| `AUTH [user] password` | Authenticate when `--requirepass` is configured (`user` must be `default`). Without a configured password, returns the Redis "no password is set" error. Until authentication succeeds, other commands return `NOAUTH Authentication required.` |
 | `SELECT index` | Only database `0` is available. |
 | `CLIENT SETNAME/GETNAME/ID/INFO` | Connection metadata and introspection. |
-| `COMMAND [INFO ...]` | Minimal `COMMAND` stub used by client libraries for capability probing. |
+| `COMMAND COUNT` | Number of commands implemented by this server. `COMMAND INFO`/`DOCS` return an empty stub used by client libraries for capability probing. |
 | `RESET` | Reset connection state (protocol, name, database selection). |
 
 ## Strings
@@ -23,8 +23,8 @@ continue to work.
 | Command | Description |
 |---|---|
 | `GET key` | Return the value, or nil when the key does not exist. |
-| `SET key value [EX s\|PX ms\|EXAT ts\|PXAT ts\|KEEPTTL] [NX\|XX] [GET]` | Set a string value with optional expiry and conditional behavior. |
-| `SETNX key value` | Set only if the key does not exist. |
+| `SET key value [EX s\|PX ms\|EXAT ts\|PXAT ts\|KEEPTTL] [NX\|XX] [GET]` | Set a string value with optional expiry and conditional behavior. The condition, TTL inheritance and write are one atomic operation. |
+| `SETNX key value` | Set only if the key does not exist (atomic with the existence check). |
 | `SETEX key seconds value` / `PSETEX key milliseconds value` | Set with an expiry. |
 | `GETSET key value` | Return the old value and set a new one. |
 | `GETDEL key` | Return the value and delete the key. |
@@ -46,9 +46,9 @@ continue to work.
 | `EXPIREAT key unix-seconds [NX\|XX\|GT\|LT]` / `PEXPIREAT` | Set an absolute expiry. A past or zero time deletes the key. |
 | `TTL key` / `PTTL key` | Return remaining time, `-1` when there is no expiry, `-2` when the key does not exist. |
 | `PERSIST key` | Remove the expiry. |
-| `SCAN cursor [MATCH pattern] [COUNT n] [TYPE type]` | Incrementally iterate keys. |
+| `SCAN cursor [MATCH pattern] [COUNT n] [TYPE type]` | Incrementally iterate keys. The cursor survives table growth: a key present for the whole scan is returned even if the table rehashes underneath it. |
 | `RANDOMKEY` | Return a random key, or nil when empty. |
-| `RENAME key newkey` / `RENAMENX key newkey` | Rename a key; the expiry is preserved. `RENAMENX` returns `0` if the destination exists. |
+| `RENAME key newkey` / `RENAMENX key newkey` | Rename a key; the expiry is preserved. Both segments are locked together, so readers never see both keys and a concurrent write is not lost. `RENAMENX` returns `0` if the destination exists. |
 | `DBSIZE` | Return the number of live keys. |
 | `KEYS pattern` | Return all matching keys. Intended for debugging on small databases. |
 | `FLUSHDB` / `FLUSHALL` | Remove all keys. |
@@ -106,6 +106,8 @@ The following Redis command families are intentionally out of scope:
 | Non-integer counter | `ERR value is not an integer or out of range` |
 | Syntax error | `ERR syntax error` |
 | Memory limit with `noeviction` | `OOM command not allowed when used memory > 'maxmemory'.` |
+| Missing authentication | `NOAUTH Authentication required.` |
+| Wrong password | `WRONGPASS invalid username-password pair or user is disabled.` |
 | Persistence was not configured | `ERR persistence is not configured` |
 | Replication was not configured | `ERR replication is not configured` |
 | `REPLICAOF` with an invalid port | `ERR Invalid master port` |

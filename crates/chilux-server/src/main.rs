@@ -73,6 +73,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Runtime limits and authentication are shared by both data-plane modes.
+    db.set_maxclients(cfg.maxclients);
+    db.set_timeout_secs(cfg.timeout_secs);
+    db.set_client_output_buffer_limit(cfg.client_output_buffer_limit);
+    db.set_bind(&cfg.bind);
+    db.set_proto_max_bulk_len(cfg.proto_max_bulk_len);
+    db.set_requirepass(cfg.requirepass.as_bytes());
+    warn_on_public_bind(&cfg.bind);
+
     if let Some((host, port)) = &cfg.replicaof {
         match db.replication().map(|repl| repl.replicaof(host, *port)) {
             Some(Ok(())) => eprintln!("chilux: following {host}:{port}"),
@@ -94,6 +103,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+/// A non-loopback bind exposes the data plane to the network; make the choice
+/// visible at startup even when the deployment file already documents it.
+fn warn_on_public_bind(bind: &str) {
+    let loopback =
+        bind == "localhost" || bind.starts_with("127.") || bind == "::1" || bind == "[::1]";
+    if !loopback {
+        eprintln!(
+            "chilux: warning: binding to {bind} accepts connections from other hosts;              use a firewall or --bind 127.0.0.1 when that is not intended"
+        );
     }
 }
 
