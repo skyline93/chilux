@@ -511,6 +511,8 @@ const CONFIG_NAMES: &[&str] = &[
     "threads",
     "backend",
     "config-file",
+    "auto-aof-rewrite-percentage",
+    "auto-aof-rewrite-min-size",
 ];
 
 pub(super) fn cmd_slowlog(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
@@ -620,6 +622,8 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
             Timeout(u64),
             Requirepass(Vec<u8>),
             ReplicaReadOnly(bool),
+            AutoRewritePercentage(u64),
+            AutoRewriteMinSize(usize),
         }
 
         // Validate every pair first: a rejected command must not leave half of
@@ -680,6 +684,19 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                     _ => return invalid_config(w, "replica-read-only", value),
                 };
                 actions.push(Action::ReplicaReadOnly(enabled));
+            } else if eq(name, b"auto-aof-rewrite-percentage") {
+                let Some(value) = parse_int(value) else {
+                    return not_an_integer(w);
+                };
+                if value < 0 {
+                    return invalid_config(w, "auto-aof-rewrite-percentage", value.to_string().as_bytes());
+                }
+                actions.push(Action::AutoRewritePercentage(value as u64));
+            } else if eq(name, b"auto-aof-rewrite-min-size") {
+                let Some(size) = parse_memory(value) else {
+                    return invalid_config(w, "auto-aof-rewrite-min-size", value);
+                };
+                actions.push(Action::AutoRewriteMinSize(size));
             } else if eq(name, b"appendonly")
                 || eq(name, b"appendfsync")
                 || eq(name, b"appendfilename")
@@ -728,6 +745,20 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                     ctx.auth_generation = db.auth_snapshot().unwrap_or(0);
                 }
                 Action::ReplicaReadOnly(enabled) => db.set_replica_read_only(enabled),
+                Action::AutoRewritePercentage(percentage) => {
+                    if let Some(persistence) = db.persistence() {
+                        persistence
+                            .auto_rewrite_percentage
+                            .store(percentage, Ordering::Relaxed);
+                    }
+                }
+                Action::AutoRewriteMinSize(size) => {
+                    if let Some(persistence) = db.persistence() {
+                        persistence
+                            .auto_rewrite_min_size
+                            .store(size as u64, Ordering::Relaxed);
+                    }
+                }
             }
         }
         return w.ok();
@@ -882,6 +913,30 @@ pub(super) fn config_value(db: &Db, name: &str) -> Option<String> {
         "repl-pending-limit" => db.replication().map_or_else(
             || "0".to_owned(),
             |replication| replication.limits().pending_limit.to_string(),
+        ),
+        "threads" => db.threads().to_string(),
+        "backend" => db.backend_name().to_owned(),
+        "config-file" => db
+            .config_file()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        "auto-aof-rewrite-percentage" => db.persistence().map_or_else(
+            || "100".to_owned(),
+            |persistence| {
+                persistence
+                    .auto_rewrite_percentage
+                    .load(Ordering::Relaxed)
+                    .to_string()
+            },
+        ),
+        "auto-aof-rewrite-min-size" => db.persistence().map_or_else(
+            || (64 * 1024 * 1024).to_string(),
+            |persistence| {
+                persistence
+                    .auto_rewrite_min_size
+                    .load(Ordering::Relaxed)
+                    .to_string()
+            },
         ),
         _ => return None,
     };

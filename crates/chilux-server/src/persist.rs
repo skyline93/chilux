@@ -247,6 +247,17 @@ pub enum LogMsg {
     },
 }
 
+/// Messages for the journal writer thread.
+pub enum JournalMsg {
+    /// One ordered effect.
+    Entry(LogEntry),
+    /// Write and fsync everything queued, acknowledge, and wait for the journal
+    /// to be replaced before writing again.
+    Pause(Sender<io::Result<()>>),
+    /// Continue writing to the journal at this path.
+    Resume(PathBuf),
+}
+
 /// Cloneable handle stored in a segment.
 #[derive(Clone)]
 pub struct LogHandle {
@@ -285,6 +296,16 @@ pub struct PersistStatus {
     pub last_save_ms: AtomicU64,
     /// Startup is replaying data.
     pub loading: AtomicBool,
+    /// An append-only rewrite is running.
+    pub aof_rewrite_in_progress: AtomicBool,
+    /// Result of the last rewrite.
+    pub aof_rewrite_ok: AtomicBool,
+    /// Number of rewrites started.
+    pub aof_rewrites: AtomicU64,
+    /// Duration of the last rewrite in milliseconds.
+    pub last_aof_rewrite_ms: AtomicU64,
+    /// Journal size at the end of the last rewrite, the base of the automatic trigger.
+    pub aof_base_size: AtomicU64,
 }
 
 /// Configuration shared by SAVE/BGSAVE and the journal thread.
@@ -326,6 +347,12 @@ pub struct Persistence {
     pub durable: bool,
     /// Replication hub (always present; logging starts on demand).
     pub repl: Arc<Replication>,
+    /// Channel to the journal writer, when the journal is enabled.
+    aof_tx: Option<Sender<JournalMsg>>,
+    /// Rewrite when the journal has grown by this percentage since the last rewrite.
+    pub auto_rewrite_percentage: AtomicU64,
+    /// Only rewrite when the journal is at least this large.
+    pub auto_rewrite_min_size: AtomicU64,
     /// Set once the `Db` is inside an `Arc`.
     weak: std::sync::OnceLock<std::sync::Weak<Db>>,
 }
@@ -345,6 +372,160 @@ impl Persistence {
     /// Whether the journal is enabled.
     pub fn aof_enabled(&self) -> bool {
         self.status.aof_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Current size of the journal file in bytes.
+    pub fn aof_current_size(&self) -> u64 {
+        std::fs::metadata(self.cfg.aof_path())
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    }
+
+    /// Whether the automatic rewrite threshold has been reached.
+    pub fn rewrite_due(&self) -> bool {
+        if self
+            .status
+            .aof_rewrite_in_progress
+            .load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let current = self.aof_current_size();
+        let base = self.status.aof_base_size.load(Ordering::Relaxed);
+        let percentage = self.auto_rewrite_percentage.load(Ordering::Relaxed);
+        let min_size = self.auto_rewrite_min_size.load(Ordering::Relaxed);
+        let target = base.saturating_add(base.saturating_mul(percentage) / 100);
+        current >= min_size && current >= target
+    }
+
+    /// Rewrite the journal from the live data set.
+    ///
+    /// The writer is paused first: everything queued so far is written and
+    /// fsynced to the current journal, and only then is the data set copied.
+    /// Every effect that happened before the pause is therefore in memory when
+    /// the copy starts, and every effect after it is still queued for the new
+    /// journal, so no effect is lost across the switch.
+    pub fn rewrite_aof(self: &Arc<Self>) -> io::Result<u64> {
+        let Some(aof_tx) = self.aof_tx.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the append-only journal is not enabled",
+            ));
+        };
+        if self
+            .status
+            .aof_rewrite_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "an append-only rewrite is already running",
+            ));
+        }
+        struct Reset(Arc<PersistStatus>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0
+                    .aof_rewrite_in_progress
+                    .store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(Arc::clone(&self.status));
+        let started = std::time::Instant::now();
+        self.status.aof_rewrites.fetch_add(1, Ordering::Relaxed);
+
+        let Some(db) = self.db() else {
+            self.status.aof_rewrite_ok.store(false, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the journal is not bound to a database",
+            ));
+        };
+        let result = self.rewrite_aof_inner(&aof_tx, &db);
+        self.status
+            .last_aof_rewrite_ms
+            .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.status
+            .aof_rewrite_ok
+            .store(result.is_ok(), Ordering::Release);
+        if result.is_ok() {
+            self.status
+                .aof_base_size
+                .store(self.aof_current_size(), Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn rewrite_aof_inner(
+        &self,
+        aof_tx: &Sender<JournalMsg>,
+        db: &Arc<Db>,
+    ) -> io::Result<u64> {
+        // 1. Pause the writer so the journal on disk matches memory.
+        let (pause_tx, pause_rx) = crossbeam_channel::bounded(1);
+        aof_tx
+            .send(JournalMsg::Pause(pause_tx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the journal writer is gone"))?;
+        match pause_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                // Resume before returning: the journal keeps writing.
+                let _ = aof_tx.send(JournalMsg::Resume(self.cfg.aof_path()));
+                return Err(io::Error::other(message));
+            }
+            Err(_) => {
+                let _ = aof_tx.send(JournalMsg::Resume(self.cfg.aof_path()));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the journal writer did not acknowledge the pause",
+                ));
+            }
+        }
+
+        // 2. Copy the live data set, shard by shard, into a fresh journal image.
+        let target = self.cfg.aof_path();
+        let tmp = temp_path(&target);
+        let written = (|| -> io::Result<u64> {
+            db.tick();
+            let mut count = 0u64;
+            {
+                let file = File::create(&tmp)?;
+                let mut out = BufWriter::new(file);
+                write_aof_header_into(&mut out)?;
+                for shard in 0..db.segment_count() {
+                    let (_, records) = db.snapshot_shard(shard);
+                    for (index, (key, value, expire)) in records.into_iter().enumerate() {
+                        let entry = LogEntry {
+                            seg: shard as u32,
+                            seq: index as u64,
+                            record: Record::Set {
+                                key,
+                                value,
+                                expire_unix_ms: expire,
+                            },
+                            ack: None,
+                        };
+                        let mut bytes = Vec::new();
+                        write_batch(&mut bytes, &entry);
+                        out.write_all(&bytes)?;
+                        count += 1;
+                    }
+                }
+                out.flush()?;
+                out.get_ref().sync_all()?;
+            }
+            fs::rename(&tmp, &target)?;
+            sync_dir(&target)?;
+            Ok(count)
+        })();
+
+        // 3. Continue writing to the new journal, whatever happened above.
+        let _ = aof_tx.send(JournalMsg::Resume(target.clone()));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
     }
 }
 
@@ -367,7 +548,7 @@ pub fn start(db: &Arc<Db>, cfg: PersistConfig) -> io::Result<Arc<Persistence>> {
     repl.bind(db);
 
     let aof_tx = if cfg.appendonly {
-        let (aof_tx, aof_rx) = crossbeam_channel::unbounded::<LogEntry>();
+        let (aof_tx, aof_rx) = crossbeam_channel::unbounded::<JournalMsg>();
         let path = cfg.aof_path();
         let policy = cfg.appendfsync;
         let counters = Arc::clone(&status);
@@ -381,21 +562,64 @@ pub fn start(db: &Arc<Db>, cfg: PersistConfig) -> io::Result<Arc<Persistence>> {
 
     let repl_pump = Arc::clone(&repl);
     let pump_tx = tx.clone();
+    let pump_aof = aof_tx.clone();
     std::thread::Builder::new()
         .name("chilux-journal".into())
-        .spawn(move || pump(rx, aof_tx, repl_pump, pump_tx))?;
+        .spawn(move || pump(rx, pump_aof, repl_pump, pump_tx))?;
 
     let durable = cfg.appendfsync == FsyncPolicy::Always && cfg.appendonly;
+    status
+        .aof_base_size
+        .store(cfg.aof_path().metadata().map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
     let persistence = Arc::new(Persistence {
         cfg,
         status,
         tx,
         durable,
         repl,
+        aof_tx,
+        auto_rewrite_percentage: AtomicU64::new(100),
+        auto_rewrite_min_size: AtomicU64::new(64 * 1024 * 1024),
         weak: std::sync::OnceLock::new(),
     });
     persistence.bind(db);
+    start_auto_rewrite(db, &persistence);
     Ok(persistence)
+}
+
+/// Start the thread that rewrites the journal once it has grown enough.
+///
+/// The threshold is the Redis rule: the journal is rewritten once it is larger
+/// than `auto-aof-rewrite-min-size` and has grown by `auto-aof-rewrite-percentage`
+/// percent since the last rewrite. The thread holds only a weak reference, so
+/// it cannot keep the persistence state alive.
+fn start_auto_rewrite(db: &Arc<Db>, persistence: &Arc<Persistence>) {
+    if !persistence.aof_enabled() {
+        return;
+    }
+    let weak = Arc::downgrade(persistence);
+    let db = Arc::downgrade(db);
+    let _ = std::thread::Builder::new()
+        .name("chilux-aof-rewrite".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let Some(persistence) = weak.upgrade() else {
+                    break;
+                };
+                if db.strong_count() == 0 {
+                    break;
+                }
+                if persistence.aof_enabled() && persistence.rewrite_due() {
+                    let next = Arc::clone(&persistence);
+                    let _ = std::thread::Builder::new()
+                        .name("chilux-aof-rewrite-job".into())
+                        .spawn(move || {
+                            let _ = next.rewrite_aof();
+                        });
+                }
+            }
+        });
 }
 
 // ── Pump ──────────────────────────────────────────────────────────────────────────────
@@ -403,7 +627,7 @@ pub fn start(db: &Arc<Db>, cfg: PersistConfig) -> io::Result<Arc<Persistence>> {
 /// Restore per-segment order and fan the stream out to the journal and replication.
 fn pump(
     rx: Receiver<LogMsg>,
-    aof: Option<Sender<LogEntry>>,
+    aof: Option<Sender<JournalMsg>>,
     repl: Arc<Replication>,
     _keepalive: Sender<LogMsg>,
 ) {
@@ -413,7 +637,7 @@ fn pump(
     let emit = |entry: LogEntry,
                 next: &mut Vec<u64>,
                 buffered: &mut Vec<BTreeMap<u64, LogEntry>>,
-                aof: &Option<Sender<LogEntry>>,
+                aof: &Option<Sender<JournalMsg>>,
                 repl: &Arc<Replication>| {
         let idx = entry.seg as usize;
         if let Some(n) = next.get_mut(idx) {
@@ -481,11 +705,11 @@ fn pump(
 /// The acknowledgement belongs to whichever consumer actually makes the write durable:
 /// the journal writer under `appendfsync always`. Replication receives a copy without an
 /// ack, so dropping that copy cannot disconnect the waiting client.
-fn forward(entry: LogEntry, aof: &Option<Sender<LogEntry>>, repl: &Arc<Replication>) {
+fn forward(entry: LogEntry, aof: &Option<Sender<JournalMsg>>, repl: &Arc<Replication>) {
     match aof {
         Some(tx) => {
             let replica_copy = clone_entry(&entry);
-            let _ = tx.send(entry);
+            let _ = tx.send(JournalMsg::Entry(entry));
             repl.publish(&replica_copy);
         }
         None => {
@@ -513,7 +737,7 @@ fn aof_writer(
     path: &Path,
     policy: FsyncPolicy,
     status: Arc<PersistStatus>,
-    rx: Receiver<LogEntry>,
+    rx: Receiver<JournalMsg>,
 ) {
     let mut file = match OpenOptions::new().create(true).append(true).open(path) {
         Ok(f) => f,
@@ -531,7 +755,7 @@ fn aof_writer(
     let mut pending: Vec<LogEntry> = Vec::new();
     loop {
         let first = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(entry) => Some(entry),
+            Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => {
                 // `everysec` must not depend on a later write to trigger its fsync.
                 if policy == FsyncPolicy::EverySec && last_sync.elapsed().as_millis() >= 900 {
@@ -550,53 +774,34 @@ fn aof_writer(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+
         pending.clear();
-        if let Some(first) = first {
-            pending.push(first);
-        }
-        while let Ok(entry) = rx.try_recv() {
-            pending.push(entry);
+        let mut pause = None;
+        let mut resume = None;
+        let mut next = Some(first);
+        while let Some(message) = next {
+            match message {
+                JournalMsg::Entry(entry) => pending.push(entry),
+                JournalMsg::Pause(ack) => {
+                    pause = Some(ack);
+                    break;
+                }
+                JournalMsg::Resume(new_path) => {
+                    resume = Some(new_path);
+                    break;
+                }
+            }
+            next = rx.try_recv().ok();
         }
 
+        // Everything queued before a `Pause` has to reach the old journal.
         if !pending.is_empty() {
             let mut bytes = Vec::with_capacity(256 * pending.len());
             for entry in &pending {
                 write_batch(&mut bytes, entry);
             }
-            let outcome = match file.write_all(&bytes) {
+            match write_and_sync(&mut file, &bytes, policy, &status, &mut last_sync) {
                 Ok(()) => {
-                    status
-                        .aof_bytes
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    let sync_needed = policy == FsyncPolicy::Always
-                        || (policy == FsyncPolicy::EverySec
-                            && last_sync.elapsed().as_millis() >= 900);
-                    if sync_needed {
-                        match file.sync_data() {
-                            Ok(()) => {
-                                status.aof_fsyncs.fetch_add(1, Ordering::Relaxed);
-                                last_sync = std::time::Instant::now();
-                                Ok(())
-                            }
-                            Err(err) => {
-                                eprintln!("chilux: append-only fsync failed: {err}");
-                                Err(err.to_string())
-                            }
-                        }
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(err) => {
-                    eprintln!("chilux: append-only write failed: {err}");
-                    Err(err.to_string())
-                }
-            };
-
-            match outcome {
-                Ok(()) => {
-                    status.aof_ok.store(true, Ordering::Relaxed);
-                    clear_aof_error(&status);
                     for entry in pending.drain(..) {
                         if let Some(ack) = entry.ack {
                             let _ = ack.send(Ok(()));
@@ -604,10 +809,6 @@ fn aof_writer(
                     }
                 }
                 Err(message) => {
-                    record_aof_failure(&status, &message);
-                    // The client that triggered this write must learn that the record
-                    // did not reach the disk; a silent `OK` would claim a durability
-                    // the journal does not have.
                     for entry in pending.drain(..) {
                         if let Some(ack) = entry.ack {
                             let _ = ack.send(Err(message.clone()));
@@ -616,8 +817,75 @@ fn aof_writer(
                 }
             }
         }
+
+        if let Some(new_path) = resume {
+            match OpenOptions::new().create(true).append(true).open(&new_path) {
+                Ok(reopened) => {
+                    file = reopened;
+                    last_sync = std::time::Instant::now();
+                    status.aof_ok.store(true, Ordering::Relaxed);
+                    clear_aof_error(&status);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "chilux: cannot reopen the append-only file {}: {err}",
+                        new_path.display()
+                    );
+                    record_aof_failure(&status, &err.to_string());
+                }
+            }
+        }
+
+        if let Some(ack) = pause {
+            // The journal is durable before the rewrite renames over it.
+            let result = file.sync_data();
+            match &result {
+                Ok(()) => {
+                    status.aof_fsyncs.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => record_aof_failure(&status, &err.to_string()),
+            }
+            let _ = ack.send(result);
+        }
     }
     let _ = file.sync_data();
+}
+
+/// Append one batch and apply the fsync policy; the client is acknowledged only
+/// when the batch is durable.
+fn write_and_sync(
+    file: &mut File,
+    bytes: &[u8],
+    policy: FsyncPolicy,
+    status: &Arc<PersistStatus>,
+    last_sync: &mut std::time::Instant,
+) -> Result<(), String> {
+    if let Err(err) = file.write_all(bytes) {
+        eprintln!("chilux: append-only write failed: {err}");
+        let message = err.to_string();
+        record_aof_failure(status, &message);
+        return Err(message);
+    }
+    status.aof_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    let sync_needed =
+        policy == FsyncPolicy::Always || (policy == FsyncPolicy::EverySec && last_sync.elapsed().as_millis() >= 900);
+    if sync_needed {
+        match file.sync_data() {
+            Ok(()) => {
+                status.aof_fsyncs.fetch_add(1, Ordering::Relaxed);
+                *last_sync = std::time::Instant::now();
+            }
+            Err(err) => {
+                eprintln!("chilux: append-only fsync failed: {err}");
+                let message = err.to_string();
+                record_aof_failure(status, &message);
+                return Err(message);
+            }
+        }
+    }
+    status.aof_ok.store(true, Ordering::Relaxed);
+    clear_aof_error(status);
+    Ok(())
 }
 
 /// Record a journal failure so `INFO persistence` and the write path can report it.

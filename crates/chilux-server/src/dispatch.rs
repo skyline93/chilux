@@ -337,6 +337,13 @@ fn run_command(
                 unknown_command(cmd, w);
             }
         }
+        12 => {
+            if eq(name, b"bgrewriteaof") {
+                cmd_bgrewriteaof(db, cmd, w);
+            } else {
+                unknown_command(cmd, w);
+            }
+        }
         _ => unknown_command(cmd, w),
     }
 }

@@ -78,6 +78,36 @@ pub(crate) fn cmd_bgsave(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     w.simple(b"Background saving started");
 }
 
+pub(crate) fn cmd_bgrewriteaof(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() != 1 {
+        return arity(w, "bgrewriteaof");
+    }
+    let Some(persistence) = db.persistence().cloned() else {
+        return w.error(b"ERR persistence is not configured");
+    };
+    if !persistence.aof_enabled() {
+        return w.error(b"ERR the append-only journal is not enabled");
+    }
+    if persistence
+        .status
+        .aof_rewrite_in_progress
+        .load(Ordering::Acquire)
+    {
+        return w.error(b"ERR Background append only file rewriting already in progress");
+    }
+    // The rewrite runs in its own thread; the reply says it started.
+    match std::thread::Builder::new()
+        .name("chilux-aof-rewrite".into())
+        .spawn(move || {
+            if let Err(err) = persistence.rewrite_aof() {
+                eprintln!("chilux: append-only rewrite failed: {err}");
+            }
+        }) {
+        Ok(_) => w.simple(b"Background append only file rewriting started"),
+        Err(_) => w.error(b"ERR cannot start the append-only rewrite"),
+    }
+}
+
 pub(crate) fn record_save(status: &crate::persist::PersistStatus, duration_ms: u64, ok: bool) {
     status.last_save_ok.store(ok, Ordering::Relaxed);
     status.last_save_ms.store(duration_ms, Ordering::Relaxed);

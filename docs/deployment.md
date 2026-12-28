@@ -162,8 +162,11 @@ redis-cli INFO replication      # master_link_status:up
 ```
 
 A replica receives a full snapshot, then the incremental command stream. The master keeps a
-1 MiB backlog, so a short network interruption resumes with a partial resynchronisation
-instead of another full snapshot. Manual promotion:
+16 MiB backlog by default (`--repl-backlog-size`), so a short network interruption resumes
+with a partial resynchronisation instead of another full snapshot. An unauthenticated replica
+needs `--masterauth` (or `--masterauth-file` / `CHILUX_MASTERAUTH`) to follow a master that
+sets `--requirepass`. A replica answers client writes with the Redis `READONLY` error unless
+`--replica-read-only no`. Manual promotion:
 
 ```bash
 redis-cli -h 10.0.0.11 REPLICAOF NO ONE
@@ -172,7 +175,22 @@ redis-cli -h 10.0.0.11 REPLICAOF NO ONE
 Point former clients at the promoted node. This version has no automatic failover and
 replicas accept writes; keep replicas read-only by convention until promotion.
 
-The journal grows with the write volume and is not rewritten automatically. To compact it:
-take a snapshot with `BGSAVE` and wait for `rdb_bgsave_in_progress:0`, stop the server,
-remove `appendonly.aof`, and start it again with `--appendonly yes`. The snapshot is then
-loaded and written out as a fresh journal.
+The journal grows with the write volume. Compact it with `BGREWRITEAOF`, which writes a
+fresh image of the data set in a background thread and replaces the journal with an atomic
+rename; wait for `aof_rewrite_in_progress:0` and `aof_last_bgrewrite_status:ok`:
+
+```bash
+redis-cli BGREWRITEAOF
+redis-cli INFO persistence
+```
+
+While the image is written the journal writer is paused: the writes that arrive during the
+rewrite are queued and appended to the new file afterwards, so a crash at any point leaves
+either the old journal or the complete new one. The rewrite is also started automatically
+once the journal is larger than `auto-aof-rewrite-min-size` (64 MiB) and has grown by
+`auto-aof-rewrite-percentage` percent (100 %) since the last rewrite; both thresholds are
+runtime-settable with `CONFIG SET`.
+
+For a cold backup, take a snapshot with `BGSAVE` and wait for `rdb_bgsave_in_progress:0`,
+copy `dump.chlx` out of `--dir`, and restore by starting a server with that file and no
+journal (when a journal exists it is authoritative).

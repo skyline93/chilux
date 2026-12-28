@@ -139,22 +139,30 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
              rdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\n\
              rdb_last_bgsave_status:{}\r\nrdb_last_bgsave_time_sec:{}\r\n\
              rdb_current_bgsave_time_sec:-1\r\nrdb_saves:{}\r\n\
-             aof_enabled:{}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n\
-             aof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n\
-             aof_last_bgrewrite_status:ok\r\naof_last_write_status:{}\r\n\
-             aof_rewrites:0\r\naof_fsync_policy:{}\r\naof_current_size:{}\r\n\
-             aof_total_fsyncs:{}\r\naof_write_errors:{}\r\n",
+             aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_rewrite_scheduled:0\r\n\
+             aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:-1\r\n\
+             aof_last_bgrewrite_status:{}\r\naof_last_write_status:{}\r\n\
+             aof_rewrites:{}\r\naof_fsync_policy:{}\r\naof_current_size:{}\r\n\
+             aof_base_size:{}\r\naof_total_fsyncs:{}\r\naof_write_errors:{}\r\n\
+             auto_aof_rewrite_percentage:{}\r\nauto_aof_rewrite_min_size:{}\r\n",
             u8::from(status.bgsave_in_progress.load(Ordering::Relaxed)),
             status.last_save_unix.load(Ordering::Relaxed),
             ok(status.last_save_ok.load(Ordering::Relaxed)),
             status.last_save_ms.load(Ordering::Relaxed) / 1000,
             status.saves.load(Ordering::Relaxed),
             u8::from(status.aof_enabled.load(Ordering::Relaxed)),
+            u8::from(status.aof_rewrite_in_progress.load(Ordering::Relaxed)),
+            status.last_aof_rewrite_ms.load(Ordering::Relaxed) / 1000,
+            ok(status.aof_rewrite_ok.load(Ordering::Relaxed)),
             ok(status.aof_ok.load(Ordering::Relaxed)),
+            status.aof_rewrites.load(Ordering::Relaxed),
             crate::persist::FsyncPolicy::from_u8(status.aof_policy.load(Ordering::Relaxed)),
-            status.aof_bytes.load(Ordering::Relaxed),
+            p.aof_current_size(),
+            status.aof_base_size.load(Ordering::Relaxed),
             status.aof_fsyncs.load(Ordering::Relaxed),
             status.aof_write_errors.load(Ordering::Relaxed),
+            p.auto_rewrite_percentage.load(Ordering::Relaxed),
+            p.auto_rewrite_min_size.load(Ordering::Relaxed),
         )
     } else {
         "loading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:0\r\n\
@@ -163,8 +171,9 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
          aof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n\
          aof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n\
          aof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\naof_rewrites:0\r\n\
-         aof_fsync_policy:everysec\r\naof_current_size:0\r\naof_total_fsyncs:0\r\n\
-         aof_write_errors:0\r\n"
+         aof_fsync_policy:everysec\r\naof_current_size:0\r\naof_base_size:0\r\n\
+         aof_total_fsyncs:0\r\naof_write_errors:0\r\n\
+         auto_aof_rewrite_percentage:100\r\nauto_aof_rewrite_min_size:67108864\r\n"
             .to_owned()
     };
 

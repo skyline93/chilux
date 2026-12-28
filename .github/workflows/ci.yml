@@ -98,6 +98,9 @@ jobs:
       - name: Snapshot latency
         run: tests/persistence/snapshot_latency.py --quick
 
+      - name: Append-only rewrite
+        run: tests/persistence/rewrite.py
+
   client-registry:
     name: client list and kill
     runs-on: ubuntu-latest

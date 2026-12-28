@@ -144,7 +144,7 @@ message names the file and the line.
 | `volatile-random` | Keys with a TTL | Random sample |
 | `volatile-ttl` | Keys with a TTL | Earliest expiry |
 
-`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len` and `replica-read-only` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
+`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len`, `replica-read-only`, `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
 
 ## Runtime environment variables
 

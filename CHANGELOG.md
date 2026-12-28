@@ -41,6 +41,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   address, type or age, backed by one registry shared by every worker.
 - `cargo xtask release-check`, run by pull-request CI and by the release
   workflow, which checks that the version and the changelog agree.
+- `BGREWRITEAOF` rewrites the journal from the live data set, with the
+  automatic thresholds `auto-aof-rewrite-percentage` and
+  `auto-aof-rewrite-min-size`, and the rewrite state in `INFO persistence`.
 
 ### Fixed
 

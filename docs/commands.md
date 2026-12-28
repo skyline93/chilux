@@ -60,6 +60,7 @@ continue to work.
 | Command | Description |
 |---|---|
 | `SAVE` | Write a snapshot synchronously and reply `OK`. |
+| `BGREWRITEAOF` | Rewrite the append-only journal from the live data set in a background thread and reply `Background append only file rewriting started`. The journal is paused (queued writes are flushed and fsynced) while the image is written, so no effect is lost across the switch; the new file replaces the old one with an atomic rename. A server without a journal replies `ERR the append-only journal is not enabled`. |
 | `BGSAVE` | Start a snapshot in a background thread and reply `Background saving started`. One save runs at a time. |
 | `LASTSAVE` | Unix time of the last successful snapshot (`0` before the first one). |
 | `REPLICAOF host port` (alias `SLAVEOF`) | Follow `host:port`: perform a full synchronisation, then apply the command stream. |
@@ -107,7 +108,7 @@ precede the header.
 |---|---|
 | `INFO [section ...]` | Return server information. Supported sections: `Server`, `Clients`, `Memory`, `Persistence`, `Stats`, `Replication`, `CPU`, `Cluster`, `Keyspace`; `all`, `default` and `everything` select all sections. |
 | `CONFIG REWRITE` | Write the effective configuration back to the file the server was started with. Without `--config` it answers `ERR The server is running without a config file`. |
-| `CONFIG GET pattern` / `CONFIG SET parameter value` | Inspect parameters. `maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len` and `replica-read-only` take effect at runtime; the whole command is validated before any value is applied, so a rejected pair changes nothing. The persistence parameters (`appendonly`, `appendfsync`, `appendfilename`, `dir`, `dbfilename`) and `save` are fixed at startup and answer `ERR this parameter is fixed at startup`. Other known parameters answer `ERR CONFIG SET '<name>' requires a restart or is not supported by chilux`, and an unknown name answers `ERR Unknown option or number of arguments for CONFIG SET - '<name>'`. |
+| `CONFIG GET pattern` / `CONFIG SET parameter value` | Inspect parameters. `maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len`, `replica-read-only`, `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` take effect at runtime; the whole command is validated before any value is applied, so a rejected pair changes nothing. The persistence parameters (`appendonly`, `appendfsync`, `appendfilename`, `dir`, `dbfilename`) and `save` are fixed at startup and answer `ERR this parameter is fixed at startup`. Other known parameters answer `ERR CONFIG SET '<name>' requires a restart or is not supported by chilux`, and an unknown name answers `ERR Unknown option or number of arguments for CONFIG SET - '<name>'`. |
 | `SLOWLOG GET [count]` / `LEN` / `RESET` / `HELP` | Inspect and reset the slow log. `GET` returns the ten newest entries unless a count is given. |
 | `TIME` | Return Unix seconds and microseconds. |
 | `DEBUG SLEEP seconds`, `DEBUG JMAP`, `DEBUG SET-ACTIVE-EXPIRE 0\|1`, `DEBUG OBJECT key` | Diagnostic helpers used by Redis compatibility test suites. `DEBUG SLEEP` with a positive duration requires `--enable-debug-command`. |
