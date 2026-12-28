@@ -181,7 +181,7 @@ impl ReplicaSink {
             if take == front.len() {
                 queue.pop_front();
             } else {
-                queue[0] = front[front.len() - take..].to_vec();
+                queue[0] = front[take..].to_vec();
             }
         }
         self.queued.fetch_sub(moved as u64, Ordering::AcqRel);

@@ -9,9 +9,11 @@
 #![warn(missing_docs)]
 
 mod clock;
+mod fast;
 mod wheel;
 
 pub use clock::CoarseClock;
+pub use fast::now_ns;
 pub use wheel::Wheel;
 
 /// Milliseconds per minute, for readability in tests.

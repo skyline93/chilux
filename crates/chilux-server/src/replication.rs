@@ -190,6 +190,20 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_drain_keeps_the_unread_tail() {
+        let sink = test_sink();
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        assert!(sink.push(payload.clone()));
+        let mut first = Vec::new();
+        assert_eq!(sink.drain_into(&mut first, 300), 300);
+        let mut rest = Vec::new();
+        let moved = sink.drain_into(&mut rest, 4096);
+        assert_eq!(moved, payload.len() - 300);
+        assert_eq!(first, payload[..300]);
+        assert_eq!(rest, payload[300..]);
+    }
+
+    #[test]
     fn the_backlog_is_bounded_by_its_configured_size() {
         let (repl, _db) = test_replication();
         let mut limits = repl.limits();

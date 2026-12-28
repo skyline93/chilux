@@ -10,11 +10,28 @@ impl Db {
     }
 
     pub fn get_hashed(&self, hash: u64, key: &[u8]) -> Option<ValueRef<'_>> {
+        self.get_hashed_with(hash, key, false)
+    }
+
+    /// A lookup that issues the slot and entry prefetches under the same read
+    /// guard as the lookup itself.
+    ///
+    /// The batch prefetch path takes one guard per prefetch step and one for the
+    /// lookup; this path takes a single guard per command instead.
+    pub fn get_prefetched(&self, hash: u64, key: &[u8]) -> Option<ValueRef<'_>> {
+        self.get_hashed_with(hash, key, true)
+    }
+
+    fn get_hashed_with(&self, hash: u64, key: &[u8], prefetch: bool) -> Option<ValueRef<'_>> {
         let now = self.now_ms();
         let now_secs = now / 1000;
         let seg = self.seg(hash);
         loop {
             let guard = seg.read();
+            if prefetch {
+                guard.table.prefetch(hash);
+                guard.table.prefetch_entry(hash);
+            }
             match guard.table.get(hash, key) {
                 None => {
                     record_miss();

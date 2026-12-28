@@ -237,7 +237,6 @@ fn connect_and_sync(
         // The sections are staged first: the live data set is only replaced once the
         // whole snapshot has been received and validated.
         let mut staged: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
-        let mut sections = 0u64;
         loop {
             let frame = conn.read_exact_vec(8)?;
             let len = u32::from_le_bytes(frame[..4].try_into().expect("4 bytes")) as usize;
@@ -264,14 +263,7 @@ fn connect_and_sync(
                     "malformed full-sync section",
                 ));
             };
-            sections += 1;
             staged.extend(section.records);
-        }
-        if sections == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "full sync produced no sections",
-            ));
         }
         // Everything arrived and every checksum matched: swap the data set in.
         db.install_records(staged);
