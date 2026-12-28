@@ -1,0 +1,13 @@
+run_id: 20261228-195053
+date: 2026-12-28T11:50:53Z
+host: greenedeMacBook-Pro-2.local
+uname: Darwin 27.3.0 arm64
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+matrix: /Users/greene/Workspace/chilux/bench/matrix.tsv
+redis: 127.0.0.1:6379
+chilux: 127.0.0.1:16390
+memtier: memtier_benchmark v=2.6.2 sha=00000000:0 bits=64 libevent=2.1.13-stable openssl=OpenSSL 4.1.1 1 Dec 2026 prometheus=yes
+persistence_mode: everysec
+append_args: --appendonly yes --appendfsync everysec
+journal_size_bytes: 1075889979
+server_log: /Users/greene/Workspace/chilux/bench/results/persistence-20261228-195002/data-everysec/server.log

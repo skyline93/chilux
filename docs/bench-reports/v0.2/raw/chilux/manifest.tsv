@@ -1,0 +1,4 @@
+id	tool	server	test	data_size	pipeline	connections	seconds	client_cpu_pct	client_thread_cpu_pct	raw
+v02-p1-get-32-p16	memtier	chilux	get	32	16	64	30	698.1	43.6	bench/results/v0.2/chilux/v02-p1-get-32-p16/raw.txt
+v02-p2-set-32-p1	memtier	chilux	set	32	1	64	30	563.8	35.2	bench/results/v0.2/chilux/v02-p2-set-32-p1/raw.txt
+v02-p3-mix-1k-p16	memtier	chilux	mixed	1024	16	64	30	670.2	41.9	bench/results/v0.2/chilux/v02-p3-mix-1k-p16/raw.txt

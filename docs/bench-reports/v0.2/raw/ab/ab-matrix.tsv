@@ -1,0 +1,5 @@
+id	tool	server	test	ratio	data_size	pipeline	threads	clients	key_max	key_pattern	seconds	notes
+ab-get-32-p16	memtier	redis	get	0:1	32	16	16	4	1000000	P:P	10	ab
+ab-set-32-p16	memtier	redis	set	1:0	32	16	16	4	1000000	P:P	10	ab
+ab-get-1k-p16	memtier	redis	get	0:1	1024	16	16	4	1000000	P:P	10	ab
+ab-set-1k-p16	memtier	redis	set	1:0	1024	16	16	4	1000000	P:P	10	ab

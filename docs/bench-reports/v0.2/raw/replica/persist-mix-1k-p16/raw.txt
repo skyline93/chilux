@@ -1,0 +1,18 @@
+Writing results to stdout
+[RUN #1] Preparing benchmark client...
+[RUN #1] Launching threads now...
+[RUN #1 10%,   1 secs] 16 threads  4 conns:     2383408 ops, 2368578 (avg: 2368578) ops/sec, 2.36GB/sec (avg: 2.36GB/sec),  0.43 (avg:  0.43) msec latency[RUN #1 20%,   2 secs] 16 threads  4 conns:     4809517 ops, 2401379 (avg: 2385011) ops/sec, 2.39GB/sec (avg: 2.38GB/sec),  0.42 (avg:  0.42) msec latency[RUN #1 30%,   3 secs] 16 threads  4 conns:     7199222 ops, 2365892 (avg: 2378631) ops/sec, 2.36GB/sec (avg: 2.37GB/sec),  0.43 (avg:  0.43) msec latency[RUN #1 40%,   4 secs] 16 threads  4 conns:     9632882 ops, 2408937 (avg: 2386215) ops/sec, 2.40GB/sec (avg: 2.38GB/sec),  0.42 (avg:  0.42) msec latency[RUN #1 50%,   5 secs] 16 threads  4 conns:    11996486 ops, 2360490 (avg: 2381102) ops/sec, 2.35GB/sec (avg: 2.37GB/sec),  0.43 (avg:  0.43) msec latency[RUN #1 60%,   6 secs] 16 threads  4 conns:    14383600 ops, 2384250 (avg: 2381624) ops/sec, 2.37GB/sec (avg: 2.37GB/sec),  0.43 (avg:  0.43) msec latency[RUN #1 70%,   7 secs] 16 threads  4 conns:    16767744 ops, 2360501 (avg: 2378598) ops/sec, 2.35GB/sec (avg: 2.37GB/sec),  0.43 (avg:  0.43) msec latency[RUN #1 81%,   8 secs] 16 threads  4 conns:    19186816 ops, 2394819 (avg: 2380631) ops/sec, 2.39GB/sec (avg: 2.37GB/sec),  0.42 (avg:  0.43) msec latency[RUN #1 91%,   9 secs] 16 threads  4 conns:    21579792 ops, 2375218 (avg: 2380029) ops/sec, 2.37GB/sec (avg: 2.37GB/sec),  0.43 (avg:  0.43) msec latency[RUN #1 100%,  10 secs]  0 threads  4 conns:    23816864 ops, 2375218 (avg: 2381644) ops/sec, 2.37GB/sec (avg: 2.37GB/sec),  0.43 (avg:  0.43) msec latency
+
+16        Threads
+4         Connections per thread
+10        Seconds
+
+
+ALL STATS
+============================================================================================================================
+Type         Ops/sec     Hits/sec   Misses/sec    Avg. Latency     p50 Latency     p99 Latency   p99.9 Latency       KB/sec 
+----------------------------------------------------------------------------------------------------------------------------
+Sets      1190821.53          ---          ---         0.42596         0.34300         1.80700         4.07900   1246510.53 
+Gets      1190821.53   1190821.53         0.00         0.42596         0.34300         1.80700         4.07900   1240695.97 
+Waits           0.00          ---          ---             ---             ---             ---             ---          --- 
+Totals    2381643.05   1190821.53         0.00         0.42596         0.34300         1.80700         4.07900   2487206.51 

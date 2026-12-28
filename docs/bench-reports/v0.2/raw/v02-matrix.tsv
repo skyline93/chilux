@@ -1,0 +1,4 @@
+id	tool	server	test	ratio	data_size	pipeline	threads	clients	key_max	key_pattern	seconds	notes
+v02-p1-get-32-p16	memtier	redis	get	0:1	32	16	16	4	1000000	P:P	30	P1: GET 32B p16 64 conns
+v02-p2-set-32-p1	memtier	redis	set	1:0	32	1	16	4	1000000	P:P	30	P2: SET 32B p1 64 conns
+v02-p3-mix-1k-p16	memtier	redis	mixed	1:1	1024	16	16	4	1000000	P:P	30	P3: 1:1 mix 1KB p16 64 conns

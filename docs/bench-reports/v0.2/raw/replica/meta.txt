@@ -1,0 +1,9 @@
+run_id: 20261228-201032
+date: 2026-12-28T12:10:32Z
+host: greenedeMacBook-Pro-2.local
+uname: Darwin 27.3.0 arm64
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+matrix: /tmp/v02-repl-matrix.tsv
+redis: 127.0.0.1:6379
+chilux: 127.0.0.1:16391
+memtier: memtier_benchmark v=2.6.2 sha=00000000:0 bits=64 libevent=2.1.13-stable openssl=OpenSSL 4.1.1 1 Dec 2026 prometheus=yes

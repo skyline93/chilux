@@ -1,0 +1,3 @@
+id	tool	server	test	data_size	pipeline	connections	seconds	client_cpu_pct	client_thread_cpu_pct	raw
+persist-get-32-p16	memtier	chilux	get	32	16	64	10	732.8	45.8	/Users/greene/Workspace/chilux/bench/results/persistence-20261228-195002/always/persist-get-32-p16/raw.txt
+persist-mix-1k-p16	memtier	chilux	mixed	1024	16	64	10	1.5	0.1	/Users/greene/Workspace/chilux/bench/results/persistence-20261228-195002/always/persist-mix-1k-p16/raw.txt

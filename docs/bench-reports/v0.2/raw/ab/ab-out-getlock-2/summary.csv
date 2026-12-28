@@ -1,0 +1,5 @@
+id,server,tool,test,data_size,pipeline,connections,client_cpu_pct,client_thread_cpu_pct,rps,p50_ms,p99_ms,p999_ms,status
+ab-get-32-p16,chilux,memtier,get,32,16,64,698.1,43.6,2829650.91,0.303,1.327,2.863,ok
+ab-set-32-p16,chilux,memtier,set,32,16,64,721.0,45.1,2416853.04,0.327,1.815,3.471,ok
+ab-get-1k-p16,chilux,memtier,get,1024,16,64,695.1,43.4,2333233.64,0.351,1.847,4.255,ok
+ab-set-1k-p16,chilux,memtier,set,1024,16,64,588.3,36.8,2119903.89,0.423,1.535,3.103,ok
