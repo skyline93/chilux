@@ -93,6 +93,26 @@ jobs:
       - name: Snapshot latency
         run: tests/persistence/snapshot_latency.py --quick
 
+  socket:
+    name: unix domain socket
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # The socket permissions, the data plane over the socket and the
+      # behaviour when the socket is already taken.
+      - name: Unix domain socket
+        run: tests/socket/unix_socket.py
+
   configuration:
     name: configuration file
     runs-on: ubuntu-latest

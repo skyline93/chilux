@@ -159,7 +159,7 @@ impl Ring {
 }
 
 struct Client {
-    stream: TcpStream,
+    stream: crate::stream::Stream,
     fd: RawFd,
     conn: Conn,
     ctx: ConnCtx,
@@ -200,10 +200,28 @@ impl Client {
     }
 }
 
+/// A listening socket the ring can accept on.
+pub enum AcceptListener {
+    /// A TCP listener.
+    Tcp(std::net::TcpListener),
+    /// A Unix domain socket listener, with the path it was bound to.
+    Unix(std::os::unix::net::UnixListener, String),
+}
+
+impl AcceptListener {
+    /// The file descriptor behind the listener.
+    pub fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(listener) => listener.as_raw_fd(),
+            Self::Unix(listener, _) => listener.as_raw_fd(),
+        }
+    }
+}
+
 /// Data-plane event loop. In single-threaded mode it accepts itself; in shared mode it takes connections from the inbox.
 pub struct Server {
     ring: Ring,
-    listener: Option<TcpListener>,
+    listeners: Vec<AcceptListener>,
     clients: Vec<Option<Client>>,
     free: Vec<usize>,
     db: Arc<Db>,
@@ -218,8 +236,8 @@ pub struct Server {
     woke: bool,
     /// Open connections, so the idle timer does not scan the slot vector.
     open_clients: usize,
-    accept_armed: bool,
-    accept_disabled: bool,
+    accept_armed: Vec<bool>,
+    accept_disabled: Vec<bool>,
     timer_armed: bool,
     timer_spec: types::Timespec,
     /// Connections that could not re-arm recv because buffers were exhausted (`ENOBUFS`); retried after this batch returns buffers.
@@ -239,6 +257,7 @@ impl Server {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
+        let listener = AcceptListener::Tcp(listener);
 
         let waker = uring::Waker::new()?;
         Self::create(Some(listener), db, cfg.net_config(), 0, None, waker)
@@ -256,19 +275,20 @@ impl Server {
     }
 
     fn create(
-        listener: Option<TcpListener>,
+        listener: Option<AcceptListener>,
         db: Arc<Db>,
         net: NetConfig,
         id_base: u64,
         inbox: Option<Receiver<NewConn>>,
         waker: uring::Waker,
     ) -> io::Result<Self> {
+        let listeners_len = usize::from(listener.is_some());
         let ring = Ring::new(RING_ENTRIES)?;
         let bufs = uring::BufRing::new(BUF_COUNT, BUF_SIZE)?;
         bufs.register(&ring.ring.submitter())?;
         Ok(Self {
             ring,
-            listener,
+            listeners: listener.into_iter().collect(),
             clients: Vec::new(),
             free: Vec::new(),
             db,
@@ -281,8 +301,8 @@ impl Server {
             wake_armed: false,
             woke: false,
             open_clients: 0,
-            accept_armed: false,
-            accept_disabled: false,
+            accept_armed: vec![false; listeners_len],
+            accept_disabled: vec![false; listeners_len],
             timer_armed: false,
             timer_spec: types::Timespec::from(TTL_TICK),
             starved: Vec::new(),
@@ -310,7 +330,7 @@ impl Server {
 
     /// Main loop. The signal thread sets `stop` and then signals an eventfd through [`Self::waker`].
     pub fn run(&mut self, stop: Option<&AtomicBool>) -> io::Result<()> {
-        if self.listener.is_some() {
+        if !self.listeners.is_empty() {
             self.arm_accept();
         }
         self.arm_wake();
@@ -323,7 +343,7 @@ impl Server {
             self.db.drain_local_stats();
             self.db.expire_tick();
             self.arm_timer();
-            if self.listener.is_some() && !self.accept_armed && !self.accept_disabled {
+            if !self.listeners.is_empty() {
                 self.arm_accept();
             }
             // The wake poll must be re-armed after every completion; eventfd is level-triggered, so wakeups before re-arming are not lost.
@@ -356,7 +376,7 @@ impl Server {
             let op = user_data >> 56;
             let idx = (user_data & 0xffff_ffff) as usize;
             match op {
-                OP_ACCEPT => self.on_accept(result, flags),
+                OP_ACCEPT => self.on_accept(result, flags, idx),
                 OP_RECV => returned |= self.on_recv(idx, result, flags),
                 OP_SEND => self.on_send(idx, result),
                 OP_WAKE => self.on_wake(),
@@ -420,18 +440,21 @@ impl Server {
     }
 
     fn arm_accept(&mut self) {
-        let Some(listener) = self.listener.as_ref() else {
-            return;
-        };
-        let entry = opcode::AcceptMulti::new(types::Fd(listener.as_raw_fd()))
-            .build()
-            .user_data(ud(OP_ACCEPT, 0));
-        self.accept_armed = true;
-        self.ring.push(entry);
+        for index in 0..self.listeners.len() {
+            if self.accept_armed[index] || self.accept_disabled[index] {
+                continue;
+            }
+            let fd = self.listeners[index].as_raw_fd();
+            let entry = opcode::AcceptMulti::new(types::Fd(fd))
+                .build()
+                .user_data(ud(OP_ACCEPT, index));
+            self.accept_armed[index] = true;
+            self.ring.push(entry);
+        }
     }
 
-    fn on_accept(&mut self, result: i32, flags: u32) {
-        self.accept_armed = cqueue::more(flags);
+    fn on_accept(&mut self, result: i32, flags: u32, index: usize) {
+        self.accept_armed[index] = cqueue::more(flags);
         if result < 0 {
             let err = io::Error::from_raw_os_error(-result);
             match err.raw_os_error() {
@@ -441,19 +464,30 @@ impl Server {
                 Some(libc::EBADF) | Some(libc::EINVAL) | Some(libc::ENOTSOCK)
                 | Some(libc::EMFILE) | Some(libc::ENFILE) => {
                     eprintln!("chilux: io_uring accept stopped: {err}");
-                    self.accept_disabled = true;
+                    self.accept_disabled[index] = true;
                 }
                 _ => eprintln!("chilux: io_uring accept: {err}"),
             }
             return;
         }
-        if let Err(err) = self.attach_fd(result) {
+        if let Err(err) = self.attach_fd(result, index) {
             eprintln!("chilux: dropping accepted connection: {err}");
         }
     }
 
     /// Turn a new fd returned by the kernel into a connection.
-    fn attach_fd(&mut self, fd: RawFd) -> io::Result<()> {
+    fn attach_fd(&mut self, fd: RawFd, index: usize) -> io::Result<()> {
+        let unix = matches!(self.listeners.get(index), Some(AcceptListener::Unix(..)));
+        if unix {
+            // SAFETY: fd is the new fd returned by AcceptMulti; ownership transfers here.
+            let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+            stream.set_nonblocking(true)?;
+            // SAFETY: fd is valid; only close-on-exec is set.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let stream = crate::stream::Stream::Unix(mio::net::UnixStream::from_std(stream));
+            let local = stream.local();
+            return self.attach(stream, 0, "unix".to_owned(), local);
+        }
         // SAFETY: fd is the new fd returned by AcceptMulti; ownership transfers here.
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         stream.set_nonblocking(true)?;
@@ -470,7 +504,12 @@ impl Server {
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
-        self.attach(TcpStream::from_std(stream), 0, peer, local)
+        self.attach(
+            crate::stream::Stream::Tcp(TcpStream::from_std(stream)),
+            0,
+            peer,
+            local,
+        )
     }
 
     fn drain_inbox(&mut self) {
@@ -488,7 +527,7 @@ impl Server {
     /// `id == 0` means use this thread's own connection number (single-threaded mode).
     fn attach(
         &mut self,
-        stream: TcpStream,
+        stream: crate::stream::Stream,
         id: u64,
         peer: String,
         local: String,
@@ -967,12 +1006,12 @@ impl Drop for Server {
 /// Same semantics as the readiness backend's acceptor, except accept and shutdown wakeups both go through io_uring.
 pub struct Acceptor {
     ring: Ring,
-    listener: TcpListener,
+    listeners: Vec<AcceptListener>,
     routes: Vec<(crossbeam_channel::Sender<NewConn>, evloop::Waker)>,
     net: NetConfig,
     waker: uring::Waker,
-    accept_armed: bool,
-    accept_disabled: bool,
+    accept_armed: Vec<bool>,
+    accept_disabled: Vec<bool>,
     wake_armed: bool,
     next: usize,
     ids: Vec<u64>,
@@ -981,20 +1020,21 @@ pub struct Acceptor {
 impl Acceptor {
     /// `listener` is bound by the calling thread; `waker` is used for shutdown: `Acceptor` waits on it itself.
     pub fn new(
-        listener: TcpListener,
+        listeners: Vec<AcceptListener>,
         routes: Vec<(crossbeam_channel::Sender<NewConn>, evloop::Waker)>,
         net: NetConfig,
         waker: uring::Waker,
     ) -> io::Result<Self> {
         let ids = vec![1u64; routes.len()];
+        let count = listeners.len();
         Ok(Self {
             ring: Ring::new(64)?,
-            listener,
+            listeners,
             routes,
             net,
             waker,
-            accept_armed: false,
-            accept_disabled: false,
+            accept_armed: vec![false; count],
+            accept_disabled: vec![false; count],
             wake_armed: false,
             next: 0,
             ids,
@@ -1008,7 +1048,10 @@ impl Acceptor {
             self.ring.wait_one()?;
             while let Some((user_data, result, flags)) = self.ring.next() {
                 match user_data >> 56 {
-                    OP_ACCEPT => self.on_accept(result, flags),
+                    OP_ACCEPT => {
+                        let index = (user_data & 0xffff_ffff) as usize;
+                        self.on_accept(result, flags, index);
+                    }
                     OP_WAKE => {
                         let _ = self.waker.drain();
                         self.wake_armed = false;
@@ -1019,7 +1062,7 @@ impl Acceptor {
                     _ => {}
                 }
             }
-            if !self.accept_armed && !self.accept_disabled {
+            if self.accept_armed.iter().any(|armed| !armed) {
                 self.arm_accept();
             }
             if !self.wake_armed {
@@ -1029,11 +1072,17 @@ impl Acceptor {
     }
 
     fn arm_accept(&mut self) {
-        let entry = opcode::AcceptMulti::new(types::Fd(self.listener.as_raw_fd()))
-            .build()
-            .user_data(ud(OP_ACCEPT, 0));
-        self.accept_armed = true;
-        self.ring.push(entry);
+        for index in 0..self.listeners.len() {
+            if self.accept_armed[index] || self.accept_disabled[index] {
+                continue;
+            }
+            let fd = self.listeners[index].as_raw_fd();
+            let entry = opcode::AcceptMulti::new(types::Fd(fd))
+                .build()
+                .user_data(ud(OP_ACCEPT, index));
+            self.accept_armed[index] = true;
+            self.ring.push(entry);
+        }
     }
 
     fn arm_wake(&mut self) {
@@ -1044,8 +1093,8 @@ impl Acceptor {
         self.ring.push(entry);
     }
 
-    fn on_accept(&mut self, result: i32, flags: u32) {
-        self.accept_armed = cqueue::more(flags);
+    fn on_accept(&mut self, result: i32, flags: u32, index: usize) {
+        self.accept_armed[index] = cqueue::more(flags);
         if result < 0 {
             let err = io::Error::from_raw_os_error(-result);
             match err.raw_os_error() {
@@ -1053,13 +1102,44 @@ impl Acceptor {
                 Some(libc::EBADF) | Some(libc::EINVAL) | Some(libc::ENOTSOCK)
                 | Some(libc::EMFILE) | Some(libc::ENFILE) => {
                     eprintln!("chilux: io_uring accept stopped: {err}");
-                    self.accept_disabled = true;
+                    self.accept_disabled[index] = true;
                 }
                 _ => eprintln!("chilux: io_uring accept: {err}"),
             }
             return;
         }
 
+        let unix = matches!(self.listeners.get(index), Some(AcceptListener::Unix(..)));
+        if unix {
+            // SAFETY: fd is the new fd returned by AcceptMulti.
+            let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(result) };
+            if stream.set_nonblocking(true).is_err() {
+                return; // drop closes the fd
+            }
+            // SAFETY: fd is valid; only close-on-exec is set.
+            unsafe { libc::fcntl(result, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let stream =
+                crate::stream::Stream::Unix(mio::net::UnixStream::from_std(stream));
+            let local = stream.local();
+            let peer = match self.listeners.get(index) {
+                Some(AcceptListener::Unix(_, path)) => path.clone(),
+                _ => "unix".to_owned(),
+            };
+            let worker = self.next;
+            let conn = NewConn {
+                stream,
+                id: ((worker as u64) << 32) | self.ids[worker],
+                peer,
+                local,
+            };
+            self.ids[worker] = self.ids[worker].wrapping_add(1);
+            self.next = (self.next + 1) % self.routes.len();
+            let (tx, waker) = &self.routes[worker];
+            if tx.send(conn).is_ok() {
+                let _ = waker.wake();
+            }
+            return;
+        }
         // SAFETY: fd is the new fd returned by AcceptMulti.
         let stream = unsafe { std::net::TcpStream::from_raw_fd(result) };
         if stream.set_nonblocking(true).is_err() {
@@ -1081,7 +1161,7 @@ impl Acceptor {
 
         let worker = self.next;
         let conn = NewConn {
-            stream: TcpStream::from_std(stream),
+            stream: crate::stream::Stream::Tcp(TcpStream::from_std(stream)),
             id: ((worker as u64) << 32) | self.ids[worker],
             peer,
             local,

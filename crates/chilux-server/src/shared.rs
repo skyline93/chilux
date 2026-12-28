@@ -34,7 +34,6 @@
 
 use std::io::{self, ErrorKind};
 use std::net::{TcpListener, ToSocketAddrs};
-use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -128,16 +127,6 @@ impl Worker {
 pub fn run(cfg: &Config, backend: Backend, db: Arc<Db>) -> io::Result<()> {
     let nthreads = cfg.resolved_threads().max(1);
 
-    let addr = format!("{}:{}", cfg.bind, cfg.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
-
-    // One listening fd, owned by the acceptor thread only. Port errors surface at startup.
-    let listener = TcpListener::bind(addr)
-        .map_err(|err| io::Error::new(err.kind(), format!("cannot listen on {addr}: {err}")))?;
-    listener.set_nonblocking(true)?;
-
     // Block before spawning any thread: workers inherit the mask, so signals only reach
     // `sigwait`.
     block_quit_signals();
@@ -193,17 +182,24 @@ pub fn run(cfg: &Config, backend: Backend, db: Arc<Db>) -> io::Result<()> {
     // wakeups go through the ring.
     let spawned = match backend {
         Backend::Mio => {
+            let listeners = bind_mio_listeners(cfg)?;
             let accept_poll = evloop::new()?;
             wakers.push(accept_poll.waker());
             std::thread::Builder::new()
                 .name("chilux-accept".into())
-                .spawn(move || accept_loop(listener, routes, net, accept_poll))
+                .spawn(move || accept_loop(listeners, routes, net, accept_poll))
         }
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         Backend::IoUring => {
+            let uring_listeners = bind_uring_listeners(cfg)?;
             let waker = evloop::uring::Waker::new()?;
             wakers.push(Waker::Uring(waker));
-            let mut acceptor = crate::uring_server::Acceptor::new(listener, routes, net, waker)?;
+            let mut acceptor = crate::uring_server::Acceptor::new(
+                uring_listeners,
+                routes,
+                net,
+                waker,
+            )?;
             std::thread::Builder::new()
                 .name("chilux-accept".into())
                 .spawn(move || acceptor.run())
@@ -217,10 +213,9 @@ pub fn run(cfg: &Config, backend: Backend, db: Arc<Db>) -> io::Result<()> {
     }
 
     eprintln!(
-        "chilux {} listening on {}:{} - {}, {} threads (shared data, {} segments), maxmemory={} ({})",
+        "chilux {} listening on {} - {}, {} threads (shared data, {} segments), maxmemory={} ({})",
         env!("CARGO_PKG_VERSION"),
-        cfg.bind,
-        cfg.port,
+        listen_address(cfg),
         evloop::backend_name(backend),
         nthreads,
         nsegs,
@@ -284,13 +279,17 @@ fn abort(
 /// `EVFILT_USER` wakeup, so connections spread evenly and one wakeup can deliver several
 /// ready connections to a worker.
 fn accept_loop(
-    listener: TcpListener,
+    listeners: Vec<crate::stream::Listener>,
     routes: Vec<(Sender<NewConn>, Waker)>,
     net: NetConfig,
     mut poll: Box<dyn EventLoop>,
 ) -> io::Result<()> {
     const LISTEN: u32 = 0;
-    poll.set_interest(listener.as_raw_fd(), LISTEN, true, false);
+    const LISTEN_UNIX: u32 = 1;
+    for (index, listener) in listeners.iter().enumerate() {
+        let token = if index == 0 { LISTEN } else { LISTEN_UNIX };
+        poll.set_interest(listener.as_raw_fd(), token, true, false);
+    }
 
     let n = routes.len();
     let mut next = 0usize;
@@ -306,7 +305,9 @@ fn accept_loop(
         for event in poll.events() {
             if event.is_wake() {
                 quit = SHUTDOWN.load(Ordering::Acquire);
-            } else if event.token() == LISTEN && event.is_readable() {
+            } else if event.is_readable()
+                && (event.token() == LISTEN || event.token() == LISTEN_UNIX)
+            {
                 readable = true;
             }
         }
@@ -317,43 +318,109 @@ fn accept_loop(
             continue;
         }
 
-        loop {
-            match listener.accept() {
-                Ok((stream, peer)) => {
-                    let peer = peer.to_string();
-                    let local = stream
-                        .local_addr()
-                        .map(|a| a.to_string())
-                        .unwrap_or_default();
-                    if net.tcp_nodelay {
-                        let _ = stream.set_nodelay(true);
+        for listener in &listeners {
+            loop {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        if net.tcp_nodelay {
+                            let _ = stream.set_nodelay(true);
+                        }
+                        let local = stream.local();
+                        let conn = NewConn {
+                            stream,
+                            id: ((next as u64) << 32) | ids[next],
+                            peer,
+                            local,
+                        };
+                        ids[next] = ids[next].wrapping_add(1);
+                        let (tx, waker) = &routes[next];
+                        if tx.send(conn).is_ok() {
+                            let _ = waker.wake();
+                        }
+                        next = (next + 1) % n;
                     }
-                    // mio's `from_std` does not change descriptor state, so switch to
-                    // non-blocking explicitly.
-                    if stream.set_nonblocking(true).is_err() {
-                        continue;
-                    }
-                    let conn = NewConn {
-                        stream: mio::net::TcpStream::from_std(stream),
-                        id: ((next as u64) << 32) | ids[next],
-                        peer,
-                        local,
-                    };
-                    ids[next] = ids[next].wrapping_add(1);
-                    let (tx, waker) = &routes[next];
-                    if tx.send(conn).is_ok() {
-                        let _ = waker.wake();
-                    }
-                    next = (next + 1) % n;
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    // A single failed connection such as ECONNABORTED must not take the
+                    // acceptor down.
+                    Err(_) => break,
                 }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                // A single failed connection such as ECONNABORTED must not take the acceptor
-                // down.
-                Err(_) => break,
             }
         }
     }
+}
+
+/// The addresses the server listens on, for the startup message.
+fn listen_address(cfg: &Config) -> String {
+    let mut parts = Vec::new();
+    if cfg.port != 0 {
+        parts.push(format!("{}:{}", cfg.bind, cfg.port));
+    }
+    if !cfg.unixsocket.is_empty() {
+        parts.push(cfg.unixsocket.clone());
+    }
+    parts.join(", ")
+}
+
+/// Bind the listening sockets for the readiness backend.
+///
+/// `--port 0` disables the TCP listener, which is what a Unix-only deployment
+/// uses.
+fn bind_mio_listeners(cfg: &Config) -> io::Result<Vec<crate::stream::Listener>> {
+    let mut listeners = Vec::new();
+    if cfg.port != 0 {
+        let addr = format!("{}:{}", cfg.bind, cfg.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
+        let listener = TcpListener::bind(addr)
+            .map_err(|err| io::Error::new(err.kind(), format!("cannot listen on {addr}: {err}")))?;
+        listener.set_nonblocking(true)?;
+        listeners.push(crate::stream::Listener::Tcp(mio::net::TcpListener::from_std(
+            listener,
+        )));
+    }
+    if !cfg.unixsocket.is_empty() {
+        let unix = crate::stream::bind_unix(std::path::Path::new(&cfg.unixsocket), cfg.unixsocketperm)?;
+        listeners.push(crate::stream::Listener::Unix(unix, cfg.unixsocket.clone()));
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no listener: --port 0 disables TCP, so --unixsocket is required",
+        ));
+    }
+    Ok(listeners)
+}
+
+/// Bind the listening sockets for the io_uring acceptor.
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn bind_uring_listeners(
+    cfg: &Config,
+) -> io::Result<Vec<crate::uring_server::AcceptListener>> {
+    let mut listeners = Vec::new();
+    if cfg.port != 0 {
+        let addr = format!("{}:{}", cfg.bind, cfg.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
+        let listener = TcpListener::bind(addr)
+            .map_err(|err| io::Error::new(err.kind(), format!("cannot listen on {addr}: {err}")))?;
+        listener.set_nonblocking(true)?;
+        listeners.push(crate::uring_server::AcceptListener::Tcp(listener));
+    }
+    if !cfg.unixsocket.is_empty() {
+        let unix =
+            crate::stream::bind_unix_std(std::path::Path::new(&cfg.unixsocket), cfg.unixsocketperm)?;
+        listeners.push(crate::uring_server::AcceptListener::Unix(unix, cfg.unixsocket.clone()));
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no listener: --port 0 disables TCP, so --unixsocket is required",
+        ));
+    }
+    Ok(listeners)
 }
 
 /// Segment count of the shared store: eight per thread by default, overridden by

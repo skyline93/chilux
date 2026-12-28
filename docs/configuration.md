@@ -13,7 +13,7 @@ A configuration file can hold the same settings; see
 | Flag | Default | Description |
 |---|---|---|
 | `--bind ADDR` | `127.0.0.1` | Address the RESP listener binds to. Use `0.0.0.0` to accept remote connections. |
-| `--port PORT` | `6379` | TCP port for the RESP listener. |
+| `--port PORT` | `6379` | TCP port for the RESP listener. `0` disables the TCP listener, which is what a Unix-only deployment uses. |
 | `--threads N` | `0` | Number of data-plane worker threads. `0` selects the available parallelism (performance cores on macOS); `1` runs a single lock-free event loop on the main thread. |
 | `--backend mio\|io_uring` | `io_uring` on Linux, `mio` elsewhere | Event-loop backend. On Linux, `io_uring` falls back to `epoll` at startup if the kernel rejects the io_uring setup. `mio` selects `epoll` on Linux and `kqueue` on macOS. |
 
@@ -30,6 +30,19 @@ storage, so the reported `used_memory` and the enforced limit agree. If a write
 lands in a segment that has nothing to evict, victims are taken from other
 segments. The minimum working set is therefore a little above the overhead of
 one initial slot array and timing wheel (tens of KiB).
+
+### Unix domain socket
+
+| Flag | Default | Description |
+|---|---|---|
+| `--unixsocket PATH` | none | Also listen on a Unix domain socket. The socket can be used at the same time as the TCP listener. |
+| `--unixsocketperm MODE` | `700` | Permission of the socket, written in octal. `0` applies the umask of the process (`0777 & ~umask`), the way Redis does it. |
+
+The socket file is removed when the server shuts down. A socket file that is
+still there belongs to another server and makes the start fail, unless the
+connection is refused: then the file is stale and is replaced.
+
+`--healthcheck` probes the socket when the server listens on it only.
 
 ### Connections
 

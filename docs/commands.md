@@ -14,7 +14,7 @@ continue to work.
 | `HELLO [version] [SETNAME name]` | Switch protocol (`2` or `3`) and return server information. |
 | `AUTH [user] password` | Authenticate when `--requirepass` is configured (`user` must be `default`). Without a configured password, returns the Redis "no password is set" error. Until authentication succeeds, other commands return `NOAUTH Authentication required.` |
 | `SELECT index` | Only database `0` is available. |
-| `CLIENT SETNAME/GETNAME/ID/INFO/SETINFO` | Connection metadata and introspection. `SETINFO` accepts and ignores its arguments. |
+| `CLIENT SETNAME/GETNAME/ID/INFO/SETINFO` | Connection metadata and introspection. `SETINFO` accepts and ignores its arguments. A client that arrives over a Unix domain socket is reported with the path of the socket as its address. |
 | `COMMAND COUNT` | Number of commands implemented by this server. `COMMAND INFO` returns the name, arity, first key, last key and key step of each requested command (`null` for an unknown one); `COMMAND DOCS` returns an empty map used by client libraries for capability probing. |
 | `RESET` | Reset connection state (protocol, name, database selection). |
 

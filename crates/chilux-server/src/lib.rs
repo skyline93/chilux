@@ -16,6 +16,7 @@ pub mod replication;
 pub mod server;
 pub mod shared;
 pub mod slowlog;
+pub mod stream;
 pub mod sys;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 pub mod uring_server;

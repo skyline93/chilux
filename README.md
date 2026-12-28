@@ -78,7 +78,9 @@ accepted. `--config PATH` reads the same settings from a file in the Redis layou
 | Flag | Default | Description |
 |---|---|---|
 | `--bind ADDR` | `127.0.0.1` | Listen address |
-| `--port PORT` | `6379` | Listen port |
+| `--port PORT` | `6379` | Listen port; `0` disables the TCP listener |
+| `--unixsocket PATH` | none | Also listen on a Unix domain socket |
+| `--unixsocketperm MODE` | `700` | Permission of the Unix socket, octal; `0` uses the umask |
 | `--threads N` | available parallelism | Worker thread count; `1` uses a single lock-free loop |
 | `--backend mio\|io_uring` | `io_uring` on Linux, `mio` elsewhere | Event-loop backend |
 | `--maxmemory SIZE` | `0` (unlimited) | Global memory budget (entries, slot arrays and timing wheel), e.g. `256mb`, `2gb` |

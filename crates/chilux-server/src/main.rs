@@ -62,7 +62,19 @@ fn main() -> ExitCode {
             .and_then(|value| value.parse().ok())
             .unwrap_or(cfg.port);
         let bind = std::env::var("CHILUX_HEALTHCHECK_BIND").unwrap_or_else(|_| cfg.bind.clone());
-        return if chilux_server::health::run(&bind, port) {
+        // A server that listens on a Unix socket only is probed through that socket.
+        let unix = std::env::var("CHILUX_HEALTHCHECK_UNIX").ok().or_else(|| {
+            if port == 0 && !cfg.unixsocket.is_empty() {
+                Some(cfg.unixsocket.clone())
+            } else {
+                None
+            }
+        });
+        return if chilux_server::health::run_with_unix(
+            &bind,
+            port,
+            unix.as_deref(),
+        ) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -139,7 +151,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if nthreads <= 1 {
+    let outcome = if nthreads <= 1 {
         run_single(&cfg, backend, db)
     } else {
         match shared::run(&cfg, backend, db) {
@@ -149,7 +161,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+    };
+    // The socket file would make the next start believe another server is still
+    // running, so it is removed on a clean shutdown.
+    if !cfg.unixsocket.is_empty() {
+        chilux_server::stream::unlink_unix(std::path::Path::new(&cfg.unixsocket));
     }
+    outcome
 }
 
 /// A non-loopback bind exposes the data plane to the network; make the choice

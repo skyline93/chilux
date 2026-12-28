@@ -79,6 +79,10 @@ pub struct Config {
     pub enable_debug_command: bool,
     /// Path of the configuration file the settings were read from.
     pub config_file: Option<String>,
+    /// Path of the Unix domain socket; empty disables it.
+    pub unixsocket: String,
+    /// Mode of the Unix domain socket; `0` uses the process umask.
+    pub unixsocketperm: u32,
 }
 
 impl Default for Config {
@@ -119,6 +123,8 @@ impl Default for Config {
             healthcheck: false,
             enable_debug_command: false,
             config_file: None,
+            unixsocket: String::new(),
+            unixsocketperm: 0o700,
         }
     }
 }
@@ -312,6 +318,10 @@ impl Config {
             "--config" => {
                 // The file was already read before the command line was applied.
                 self.config_file = Some(value.to_owned());
+            }
+            "--unixsocket" => self.unixsocket = value.to_owned(),
+            "--unixsocketperm" => {
+                self.unixsocketperm = parse_mode(flag, value)?;
             }
             other => return Err(ConfigError::UnknownFlag(other.to_owned())),
         }
@@ -533,7 +543,27 @@ fn is_value_flag(flag: &str) -> bool {
             | "--repl-max-fullsync"
             | "--repl-pending-limit"
             | "--config"
+            | "--unixsocket"
+            | "--unixsocketperm"
     )
+}
+
+/// Parse an octal file mode such as `700`.
+fn parse_mode(flag: &str, value: &str) -> Result<u32, ConfigError> {
+    let trimmed = value.trim();
+    let mode = u32::from_str_radix(trimmed, 8).map_err(|_| ConfigError::InvalidValue {
+        flag: flag.to_owned(),
+        value: trimmed.to_owned(),
+        reason: "expected an octal file mode",
+    })?;
+    if mode > 0o777 {
+        return Err(ConfigError::InvalidValue {
+            flag: flag.to_owned(),
+            value: trimmed.to_owned(),
+            reason: "expected a mode between 000 and 777",
+        });
+    }
+    Ok(mode)
 }
 
 /// Parse sizes such as `1024`, `64k`, `1mb` and `2g`.
@@ -711,6 +741,8 @@ OPTIONS:
   --repl-pending-limit <SIZE>     Bytes buffered for a replica that is still syncing, default the backlog size
   --healthcheck                   Connect to the local port and send PING; used as a container health check
   --config <PATH>                 Read the configuration from a file; command-line flags win
+  --unixsocket <PATH>             Also listen on a Unix domain socket
+  --unixsocketperm <MODE>         Mode of the Unix socket, octal; 0 uses the umask, default 700
   --enable-debug-command          Allow blocking DEBUG subcommands such as DEBUG SLEEP
   -h, --help                      Print this help
   -V, --version                   Print the version

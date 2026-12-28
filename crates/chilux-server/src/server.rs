@@ -26,13 +26,14 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 
-use mio::net::{TcpListener, TcpStream};
+use mio::net::TcpListener;
 
 use crate::config::Config;
 use crate::dispatch::{ConnCtx, Db};
 use crate::evloop::{self, EventLoop, Waker};
 use crate::pipeline::{PROTOCOL_TOO_BIG, process_buffer};
 use crate::replication::{DRAIN_CHUNK, PsyncRequest, REPLICA_INPUT_LIMIT, ReplicaSink};
+use crate::stream::Stream;
 use chilux_net::{Conn, NetConfig};
 
 /// Connection token (connection index within this core). 0 is reserved for the listening socket.
@@ -40,6 +41,8 @@ type Token = u32;
 
 /// Fixed token for the listening socket; connection tokens start at 1.
 const LISTENER: Token = 0;
+/// The token of the Unix domain socket listener.
+const LISTENER_UNIX: Token = 1;
 
 /// Idle wait policy for `kevent64`. Defaults to `None` (sleep until an event);
 /// `CHILUX_POLL_US=<microseconds>` switches to a short timed sleep, used to quantify
@@ -73,6 +76,10 @@ pub struct Server {
     /// mode only the acceptor thread has one, worker threads leave `listener` as `None`
     /// and receive connections from `inbox`.
     listener: Option<TcpListener>,
+    /// The Unix domain socket listener, when one is configured.
+    unix_listener: Option<mio::net::UnixListener>,
+    /// The path of the Unix domain socket, reported as the peer address.
+    unix_path: String,
     net: NetConfig,
     db: Arc<Db>,
     /// Indexed by token (`Token(0)` is the listening socket, connections start at 1).
@@ -104,14 +111,14 @@ pub struct Server {
 
 /// One accepted connection handed over by the acceptor thread.
 pub struct NewConn {
-    pub stream: mio::net::TcpStream,
+    pub stream: Stream,
     pub id: u64,
     pub peer: String,
     pub local: String,
 }
 
 struct Client {
-    stream: TcpStream,
+    stream: Stream,
     conn: Conn,
     ctx: ConnCtx,
     /// Whether `WRITABLE` is currently registered.
@@ -132,19 +139,44 @@ impl Server {
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no address to bind"))?;
-        let listener = TcpListener::bind(addr)?;
+        let listener = if cfg.port == 0 {
+            None
+        } else {
+            Some(TcpListener::bind(addr)?)
+        };
+        let unix_listener = if cfg.unixsocket.is_empty() {
+            None
+        } else {
+            Some(crate::stream::bind_unix(
+                std::path::Path::new(&cfg.unixsocket),
+                cfg.unixsocketperm,
+            )?)
+        };
+        if listener.is_none() && unix_listener.is_none() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "no listener: --port 0 disables TCP, so --unixsocket is required",
+            ));
+        }
         let mut poll = evloop::new()?;
-        poll.set_interest(AsRawFd::as_raw_fd(&listener), LISTENER, true, false);
+        if let Some(listener) = listener.as_ref() {
+            poll.set_interest(AsRawFd::as_raw_fd(listener), LISTENER, true, false);
+        }
+        if let Some(unix_listener) = unix_listener.as_ref() {
+            poll.set_interest(unix_listener.as_raw_fd(), LISTENER_UNIX, true, false);
+        }
 
         let net = cfg.net_config();
         Ok(Self {
             poll,
-            listener: Some(listener),
+            listener,
+            unix_listener,
+            unix_path: cfg.unixsocket.clone(),
             net,
             db,
             clients: Vec::new(),
             free: Vec::new(),
-            next_token: 1,
+            next_token: 2,
             id_base: 0,
             next_id: 1,
             inbox: None,
@@ -170,11 +202,13 @@ impl Server {
         Self {
             poll,
             listener: None,
+            unix_listener: None,
+            unix_path: String::new(),
             net,
             db,
             clients: Vec::new(),
             free: Vec::new(),
-            next_token: 1,
+            next_token: 2,
             id_base,
             next_id: 1,
             inbox: Some(inbox),
@@ -263,6 +297,7 @@ impl Server {
                 let (token, readable, writable) = self.ready[i];
                 match &self.listener {
                     Some(_) if token == LISTENER => self.accept_ready(),
+                    Some(_) if token == LISTENER_UNIX => self.accept_ready_unix(),
                     _ => self.on_event(token, readable, writable),
                 }
             }
@@ -352,6 +387,7 @@ impl Server {
                     if self.net.tcp_nodelay {
                         let _ = stream.set_nodelay(true);
                     }
+                    let stream = crate::stream::Stream::Tcp(stream);
                     if !self.attach(stream, 0, peer.to_string(), local) {
                         continue;
                     }
@@ -364,11 +400,34 @@ impl Server {
         self.listener = Some(listener);
     }
 
+    /// Accept the connections waiting on the Unix domain socket.
+    fn accept_ready_unix(&mut self) {
+        let Some(listener) = self.unix_listener.take() else {
+            return;
+        };
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let stream = crate::stream::Stream::Unix(stream);
+                    let local = stream.local();
+                    let peer = self.unix_path.clone();
+                    if !self.attach(stream, 0, peer, local) {
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        self.unix_listener = Some(listener);
+    }
+
     /// Attach a connection to this thread's event loop. `id == 0` means use the thread's own connection number.
     ///
     /// Returns `false` when the connection was rejected (`maxclients`) or no
     /// token is available; the stream is already shut down in that case.
-    fn attach(&mut self, stream: TcpStream, id: u64, peer: String, local: String) -> bool {
+    fn attach(&mut self, stream: Stream, id: u64, peer: String, local: String) -> bool {
         if !self.db.try_connection_opened() {
             let _ = stream.shutdown(Shutdown::Both);
             return false;
@@ -386,8 +445,7 @@ impl Server {
                 token
             }
         };
-        self.poll
-            .set_interest(AsRawFd::as_raw_fd(&stream), token, true, false);
+        self.poll.set_interest(stream.as_raw_fd(), token, true, false);
 
         let id = if id == 0 {
             let id = self.id_base + self.next_id;
@@ -397,7 +455,7 @@ impl Server {
             id
         };
         let mut ctx = ConnCtx::new(id, peer, local);
-        ctx.fd = AsRawFd::as_raw_fd(&stream);
+        ctx.fd = stream.as_raw_fd();
         if self.clients.len() <= token as usize {
             self.clients.resize_with(token as usize + 1, || None);
         }
@@ -627,7 +685,7 @@ impl Server {
         if want_write == client.want_write && want_read == client.want_read {
             return;
         }
-        let fd = AsRawFd::as_raw_fd(&client.stream);
+        let fd = client.stream.as_raw_fd();
         self.poll.set_interest(fd, token, want_read, want_write);
         client.want_write = want_write;
         client.want_read = want_read;
