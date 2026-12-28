@@ -104,6 +104,7 @@ precede the header.
 | Command | Description |
 |---|---|
 | `INFO [section ...]` | Return server information. Supported sections: `Server`, `Clients`, `Memory`, `Persistence`, `Stats`, `Replication`, `CPU`, `Cluster`, `Keyspace`; `all`, `default` and `everything` select all sections. |
+| `CONFIG REWRITE` | Write the effective configuration back to the file the server was started with. Without `--config` it answers `ERR The server is running without a config file`. |
 | `CONFIG GET pattern` / `CONFIG SET parameter value` | Inspect parameters. `maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len` and `replica-read-only` take effect at runtime; the whole command is validated before any value is applied, so a rejected pair changes nothing. The persistence parameters (`appendonly`, `appendfsync`, `appendfilename`, `dir`, `dbfilename`) and `save` are fixed at startup and answer `ERR this parameter is fixed at startup`. Other known parameters answer `ERR CONFIG SET '<name>' requires a restart or is not supported by chilux`, and an unknown name answers `ERR Unknown option or number of arguments for CONFIG SET - '<name>'`. |
 | `SLOWLOG GET [count]` / `LEN` / `RESET` / `HELP` | Inspect and reset the slow log. `GET` returns the ten newest entries unless a count is given. |
 | `TIME` | Return Unix seconds and microseconds. |

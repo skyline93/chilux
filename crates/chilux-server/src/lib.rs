@@ -5,6 +5,7 @@
 //! protocol input and drive the command dispatcher in-process.
 
 pub mod config;
+pub mod config_file;
 pub mod dispatch;
 pub mod evloop;
 pub mod health;

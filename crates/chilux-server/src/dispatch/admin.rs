@@ -396,6 +396,9 @@ const CONFIG_NAMES: &[&str] = &[
     "max-replicas",
     "repl-max-fullsync",
     "repl-pending-limit",
+    "threads",
+    "backend",
+    "config-file",
 ];
 
 pub(super) fn cmd_slowlog(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
@@ -622,7 +625,14 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
         return w.ok();
     }
     if eq(sub, b"rewrite") {
-        return w.error(b"ERR The server is running without a config file");
+        let Some(path) = db.config_file() else {
+            return w.error(b"ERR The server is running without a config file");
+        };
+        let dump = db.config_dump();
+        return match crate::config_file::write_atomic(&path, &dump) {
+            Ok(()) => w.ok(),
+            Err(err) => w.error(format!("ERR cannot write {}: {err}", path.display()).as_bytes()),
+        };
     }
     let mut msg = Vec::with_capacity(64);
     msg.extend_from_slice(b"ERR Unknown subcommand or wrong number of arguments for '");

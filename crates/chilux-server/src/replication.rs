@@ -514,6 +514,15 @@ impl Replication {
         *self.masterauth.write().expect("masterauth lock poisoned") = password;
     }
 
+    /// The configured master password, for `CONFIG REWRITE`.
+    pub fn masterauth_value(&self) -> Option<String> {
+        self.masterauth
+            .read()
+            .expect("masterauth lock poisoned")
+            .as_ref()
+            .map(|password| String::from_utf8_lossy(password).into_owned())
+    }
+
     /// Whether a master password is configured.
     pub fn has_masterauth(&self) -> bool {
         self.masterauth

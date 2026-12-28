@@ -56,4 +56,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/chilux"]
 # The container has to bind on a non-loopback address to be reachable through
 # `-p`; the server prints a warning at startup so this choice stays visible.
+# The settings can also come from a file: --config /etc/chilux/chilux.conf
 CMD ["--bind", "0.0.0.0", "--port", "6379"]

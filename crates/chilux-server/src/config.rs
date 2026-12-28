@@ -77,6 +77,8 @@ pub struct Config {
     pub healthcheck: bool,
     /// Allow `DEBUG SLEEP` and other blocking diagnostics.
     pub enable_debug_command: bool,
+    /// Path of the configuration file the settings were read from.
+    pub config_file: Option<String>,
 }
 
 impl Default for Config {
@@ -116,6 +118,7 @@ impl Default for Config {
             show_version: false,
             healthcheck: false,
             enable_debug_command: false,
+            config_file: None,
         }
     }
 }
@@ -134,14 +137,36 @@ fn default_backend() -> Backend {
 }
 
 impl Config {
-    /// Parse command-line arguments. Both `--flag value` and `--flag=value` are accepted.
+    /// Parse the configuration.
+    ///
+    /// The settings come from three places, in this order: the built-in
+    /// defaults, the configuration file named by `--config`, and the command
+    /// line. An explicit command-line flag always wins over the file.
     pub fn parse<I>(args: I) -> Result<Self, ConfigError>
     where
         I: IntoIterator<Item = String>,
     {
-        let mut cfg = Self::default();
-        let mut it = args.into_iter();
+        let args: Vec<String> = args.into_iter().collect();
 
+        // The configuration file is the base for everything the command line
+        // does not mention.
+        let config_file = find_config_file(&args);
+        let mut cfg = Config::default();
+        if let Some(path) = &config_file {
+            crate::config_file::load(std::path::Path::new(path), &mut cfg)?;
+        }
+        cfg.apply_args(&args)?;
+        cfg.config_file = config_file;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Apply the command-line arguments.
+    ///
+    /// Only the flags that actually appear are applied, so a value from the
+    /// configuration file survives unless the command line overrides it.
+    fn apply_args(&mut self, args: &[String]) -> Result<(), ConfigError> {
+        let mut it = args.iter().cloned();
         while let Some(arg) = it.next() {
             let (flag, inline) = match arg.split_once('=') {
                 Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
@@ -150,19 +175,19 @@ impl Config {
 
             match flag.as_str() {
                 "--help" | "-h" => {
-                    cfg.show_help = true;
+                    self.show_help = true;
                     continue;
                 }
                 "--version" | "-V" => {
-                    cfg.show_version = true;
+                    self.show_version = true;
                     continue;
                 }
                 "--healthcheck" => {
-                    cfg.healthcheck = true;
+                    self.healthcheck = true;
                     continue;
                 }
                 "--enable-debug-command" => {
-                    cfg.enable_debug_command = true;
+                    self.enable_debug_command = true;
                     continue;
                 }
                 _ => {}
@@ -181,122 +206,149 @@ impl Config {
                     .next()
                     .ok_or_else(|| ConfigError::MissingValue(flag.clone()))?,
             };
-
-            match flag.as_str() {
-                "--bind" => cfg.bind = value,
-                "--port" => cfg.port = parse_u16(&flag, &value)?,
-                "--threads" => cfg.threads = parse_usize(&flag, &value)?,
-                "--backend" => {
-                    cfg.backend = Backend::parse(&value).ok_or(ConfigError::InvalidValue {
-                        flag,
-                        value,
-                        reason: "expected `mio` or `io_uring`",
-                    })?;
-                }
-                "--maxmemory" => cfg.maxmemory = parse_size(&flag, &value)?,
-                "--maxclients" => cfg.maxclients = parse_usize(&flag, &value)?,
-                "--timeout" => cfg.timeout_secs = parse_u64(&flag, &value)?,
-                "--client-output-buffer-limit" => {
-                    cfg.client_output_buffer_limit = parse_size(&flag, &value)?;
-                }
-                "--proto-max-bulk-len" => {
-                    let size = parse_size(&flag, &value)?;
-                    if !(1024 * 1024..=512 * 1024 * 1024).contains(&size) {
-                        return Err(ConfigError::InvalidValue {
-                            flag,
-                            value,
-                            reason: "expected 1mb..512mb",
-                        });
-                    }
-                    cfg.proto_max_bulk_len = size;
-                }
-                "--requirepass" => cfg.requirepass = value,
-                "--requirepass-file" => cfg.requirepass_file = Some(value),
-                "--masterauth" => cfg.masterauth = value,
-                "--masterauth-file" => cfg.masterauth_file = Some(value),
-                "--maxmemory-policy" => {
-                    cfg.maxmemory_policy = EvictionPolicy::from_str(&value).map_err(|_| {
-                        ConfigError::InvalidValue {
-                            flag,
-                            value,
-                            reason: "expected a Redis maxmemory-policy name",
-                        }
-                    })?;
-                }
-                "--slowlog-log-slower-than" => {
-                    cfg.slowlog_threshold_us = parse_i64(&flag, &value)?;
-                }
-                "--slowlog-max-len" => cfg.slowlog_max_len = parse_usize(&flag, &value)?,
-                "--metrics-bind" => cfg.metrics_bind = value,
-                "--metrics-port" => cfg.metrics_port = parse_u16(&flag, &value)?,
-                "--dir" => cfg.dir = value,
-                "--dbfilename" => cfg.dbfilename = value,
-                "--appendfilename" => cfg.appendfilename = value,
-                "--appendonly" => {
-                    cfg.appendonly = parse_bool(&flag, &value)?;
-                }
-                "--appendfsync" => {
-                    cfg.appendfsync =
-                        FsyncPolicy::parse(&value).ok_or(ConfigError::InvalidValue {
-                            flag,
-                            value,
-                            reason: "expected `always`, `everysec` or `no`",
-                        })?;
-                }
-                "--replicaof" => {
-                    cfg.replicaof = parse_replicaof(&flag, &value, has_inline, &mut it)?;
-                }
-                "--replica-read-only" => {
-                    cfg.replica_read_only = parse_bool(&flag, &value)?;
-                }
-                "--repl-backlog-size" => {
-                    cfg.repl_backlog_size = parse_size(&flag, &value)?;
-                }
-                "--repl-timeout" => {
-                    cfg.repl_timeout_secs = parse_u64(&flag, &value)?;
-                }
-                "--max-replicas" => {
-                    cfg.max_replicas = parse_usize(&flag, &value)?;
-                }
-                "--repl-max-fullsync" => {
-                    cfg.repl_max_fullsync = parse_usize(&flag, &value)?;
-                }
-                "--repl-pending-limit" => {
-                    cfg.repl_pending_limit = parse_size(&flag, &value)?;
-                }
-                other => return Err(ConfigError::UnknownFlag(other.to_owned())),
-            }
+            // `replicaof` takes a second token unless the first one carries the port.
+            let extra =
+                if flag == "--replicaof" && (!has_inline || value.eq_ignore_ascii_case("no")) {
+                    it.next()
+                } else {
+                    None
+                };
+            self.apply_flag(&flag, &value, has_inline, extra)?;
         }
+        Ok(())
+    }
 
-        if cfg.maxclients == 0 {
+    /// Apply one flag.
+    ///
+    /// The command line and the configuration file share this path, so both
+    /// accept the same flags and the same values.
+    pub(crate) fn apply_flag(
+        &mut self,
+        flag: &str,
+        value: &str,
+        has_inline: bool,
+        extra: Option<String>,
+    ) -> Result<(), ConfigError> {
+        match flag {
+            "--bind" => self.bind = value.to_owned(),
+            "--port" => self.port = parse_u16(flag, value)?,
+            "--threads" => self.threads = parse_usize(flag, value)?,
+            "--backend" => {
+                self.backend = Backend::parse(value).ok_or(ConfigError::InvalidValue {
+                    flag: flag.to_owned(),
+                    value: value.to_owned(),
+                    reason: "expected `mio` or `io_uring`",
+                })?;
+            }
+            "--maxmemory" => self.maxmemory = parse_size(flag, value)?,
+            "--maxclients" => self.maxclients = parse_usize(flag, value)?,
+            "--timeout" => self.timeout_secs = parse_u64(flag, value)?,
+            "--client-output-buffer-limit" => {
+                self.client_output_buffer_limit = parse_size(flag, value)?;
+            }
+            "--proto-max-bulk-len" => {
+                let size = parse_size(flag, value)?;
+                if !(1024 * 1024..=512 * 1024 * 1024).contains(&size) {
+                    return Err(ConfigError::InvalidValue {
+                        flag: flag.to_owned(),
+                        value: value.to_owned(),
+                        reason: "expected 1mb..512mb",
+                    });
+                }
+                self.proto_max_bulk_len = size;
+            }
+            "--requirepass" => self.requirepass = value.to_owned(),
+            "--requirepass-file" => self.requirepass_file = Some(value.to_owned()),
+            "--masterauth" => self.masterauth = value.to_owned(),
+            "--masterauth-file" => self.masterauth_file = Some(value.to_owned()),
+            "--maxmemory-policy" => {
+                self.maxmemory_policy =
+                    EvictionPolicy::from_str(value).map_err(|_| ConfigError::InvalidValue {
+                        flag: flag.to_owned(),
+                        value: value.to_owned(),
+                        reason: "expected a Redis maxmemory-policy name",
+                    })?;
+            }
+            "--slowlog-log-slower-than" => {
+                self.slowlog_threshold_us = parse_i64(flag, value)?;
+            }
+            "--slowlog-max-len" => self.slowlog_max_len = parse_usize(flag, value)?,
+            "--metrics-bind" => self.metrics_bind = value.to_owned(),
+            "--metrics-port" => self.metrics_port = parse_u16(flag, value)?,
+            "--dir" => self.dir = value.to_owned(),
+            "--dbfilename" => self.dbfilename = value.to_owned(),
+            "--appendfilename" => self.appendfilename = value.to_owned(),
+            "--appendonly" => {
+                self.appendonly = parse_bool(flag, value)?;
+            }
+            "--appendfsync" => {
+                self.appendfsync = FsyncPolicy::parse(value).ok_or(ConfigError::InvalidValue {
+                    flag: flag.to_owned(),
+                    value: value.to_owned(),
+                    reason: "expected `always`, `everysec` or `no`",
+                })?;
+            }
+            "--replicaof" => {
+                self.replicaof = parse_replicaof(flag, value, has_inline, extra)?;
+            }
+            "--replica-read-only" => {
+                self.replica_read_only = parse_bool(flag, value)?;
+            }
+            "--repl-backlog-size" => {
+                self.repl_backlog_size = parse_size(flag, value)?;
+            }
+            "--repl-timeout" => {
+                self.repl_timeout_secs = parse_u64(flag, value)?;
+            }
+            "--max-replicas" => {
+                self.max_replicas = parse_usize(flag, value)?;
+            }
+            "--repl-max-fullsync" => {
+                self.repl_max_fullsync = parse_usize(flag, value)?;
+            }
+            "--repl-pending-limit" => {
+                self.repl_pending_limit = parse_size(flag, value)?;
+            }
+            "--config" => {
+                // The file was already read before the command line was applied.
+                self.config_file = Some(value.to_owned());
+            }
+            other => return Err(ConfigError::UnknownFlag(other.to_owned())),
+        }
+        Ok(())
+    }
+
+    /// Reject a configuration that cannot work.
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.maxclients == 0 {
             return Err(ConfigError::InvalidValue {
                 flag: "--maxclients".to_owned(),
                 value: "0".to_owned(),
                 reason: "expected a positive integer",
             });
         }
-        if cfg.repl_backlog_size == 0 {
+        if self.repl_backlog_size == 0 {
             return Err(ConfigError::InvalidValue {
                 flag: "--repl-backlog-size".to_owned(),
                 value: "0".to_owned(),
                 reason: "expected a positive size",
             });
         }
-        if cfg.max_replicas == 0 {
+        if self.max_replicas == 0 {
             return Err(ConfigError::InvalidValue {
                 flag: "--max-replicas".to_owned(),
                 value: "0".to_owned(),
                 reason: "expected a positive integer",
             });
         }
-        if cfg.repl_max_fullsync == 0 {
+        if self.repl_max_fullsync == 0 {
             return Err(ConfigError::InvalidValue {
                 flag: "--repl-max-fullsync".to_owned(),
                 value: "0".to_owned(),
                 reason: "expected a positive integer",
             });
         }
-        Ok(cfg)
+        Ok(())
     }
 
     /// Network parameters derived from the limits.
@@ -419,6 +471,31 @@ impl Config {
     }
 }
 
+/// Find the `--config` argument, in both the `--config value` and the
+/// `--config=value` form.
+fn find_config_file(args: &[String]) -> Option<String> {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--config" {
+            return it.next().cloned();
+        }
+        if let Some(value) = inline_value(arg, "--config") {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The value of a `--flag=value` argument, if the argument is that flag.
+fn inline_value(arg: &str, flag: &str) -> Option<String> {
+    let (name, value) = arg.split_once('=')?;
+    if name == flag {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Flags that take a value.
 ///
 /// Must stay in sync with the value-matching arms above; add new flags in both places.
@@ -455,6 +532,7 @@ fn is_value_flag(flag: &str) -> bool {
             | "--max-replicas"
             | "--repl-max-fullsync"
             | "--repl-pending-limit"
+            | "--config"
     )
 }
 
@@ -535,16 +613,14 @@ fn parse_bool(flag: &str, value: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn parse_replicaof<I: Iterator<Item = String>>(
+fn parse_replicaof(
     flag: &str,
     value: &str,
     has_inline: bool,
-    it: &mut I,
+    extra: Option<String>,
 ) -> Result<Option<(String, u16)>, ConfigError> {
     if value.eq_ignore_ascii_case("no") {
-        let second = it
-            .next()
-            .ok_or_else(|| ConfigError::MissingValue(flag.to_owned()))?;
+        let second = extra.ok_or_else(|| ConfigError::MissingValue(flag.to_owned()))?;
         if second.eq_ignore_ascii_case("one") {
             return Ok(None);
         }
@@ -564,9 +640,7 @@ fn parse_replicaof<I: Iterator<Item = String>>(
             reason: "expected `host:port`",
         });
     } else {
-        let port = it
-            .next()
-            .ok_or_else(|| ConfigError::MissingValue(flag.to_owned()))?;
+        let port = extra.ok_or_else(|| ConfigError::MissingValue(flag.to_owned()))?;
         (value.to_owned(), port)
     };
     if host.is_empty() {
@@ -636,6 +710,7 @@ OPTIONS:
   --repl-max-fullsync <N>         Maximum number of concurrent full synchronisations, default 4
   --repl-pending-limit <SIZE>     Bytes buffered for a replica that is still syncing, default the backlog size
   --healthcheck                   Connect to the local port and send PING; used as a container health check
+  --config <PATH>                 Read the configuration from a file; command-line flags win
   --enable-debug-command          Allow blocking DEBUG subcommands such as DEBUG SLEEP
   -h, --help                      Print this help
   -V, --version                   Print the version
@@ -660,6 +735,15 @@ pub enum ConfigError {
         /// Expected format.
         reason: &'static str,
     },
+    /// A problem in the configuration file.
+    File {
+        /// Path of the file.
+        path: String,
+        /// Line the problem was found on; `0` for the file as a whole.
+        line: usize,
+        /// What is wrong.
+        reason: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -672,6 +756,13 @@ impl fmt::Display for ConfigError {
                 value,
                 reason,
             } => write!(f, "invalid value `{value}` for `{flag}`: {reason}"),
+            Self::File { path, line, reason } => {
+                if *line == 0 {
+                    write!(f, "{path}: {reason}")
+                } else {
+                    write!(f, "{path}:{line}: {reason}")
+                }
+            }
         }
     }
 }
@@ -810,6 +901,30 @@ mod tests {
 
         let none = parse(&["--replicaof", "no", "one"]).unwrap();
         assert_eq!(none.replicaof, None);
+    }
+
+    #[test]
+    fn the_configuration_file_is_the_base_and_the_command_line_wins() {
+        let path = std::env::temp_dir().join(format!(
+            "chilux-config-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, "port 6380\nmaxmemory 256mb\nthreads 2\n").expect("write");
+
+        let from_file = parse(&["--config", path.to_str().expect("path")]).expect("parse");
+        assert_eq!(from_file.port, 6380);
+        assert_eq!(from_file.maxmemory, 256 * 1024 * 1024);
+        assert_eq!(from_file.threads, 2);
+        assert_eq!(from_file.config_file.as_deref(), path.to_str());
+
+        // An explicit command-line flag overrides the file.
+        let overridden =
+            parse(&["--config", path.to_str().expect("path"), "--port", "6390"]).expect("parse");
+        assert_eq!(overridden.port, 6390);
+        assert_eq!(overridden.maxmemory, 256 * 1024 * 1024);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

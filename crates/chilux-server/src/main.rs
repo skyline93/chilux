@@ -106,6 +106,7 @@ fn main() -> ExitCode {
         }
     };
     db.set_requirepass(&requirepass);
+    db.set_startup_config(cfg.clone());
     db.set_replica_read_only(cfg.replica_read_only);
     warn_on_public_bind(&cfg.bind);
 

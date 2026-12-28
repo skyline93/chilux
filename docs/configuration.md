@@ -3,6 +3,9 @@
 chilux is configured through command-line flags. Both `--flag value` and `--flag=value`
 forms are accepted. Run `chilux --help` to print the flags for the installed version.
 
+A configuration file can hold the same settings; see
+[Configuration file](#configuration-file).
+
 ## Flags
 
 ### Network
@@ -76,10 +79,42 @@ follows the same order with `--masterauth-file`, `CHILUX_MASTERAUTH` and `--mast
 | `--metrics-bind ADDR` | `127.0.0.1` | Address the Prometheus endpoint binds to. |
 | `--metrics-port PORT` | `0` | Prometheus endpoint port. `0` disables the endpoint. |
 
+### Configuration file
+
+`--config PATH` reads the settings from a file. The file uses the Redis layout: one
+`keyword value` directive per line, `#` comments and blank lines. The keyword is a flag
+name without the leading dashes, so `port 6379` is the same as `--port 6379`. A value
+may be quoted with double quotes, which keeps spaces and allows a backslash escape.
+
+```
+# chilux configuration
+port 6379
+maxmemory 256mb
+appendonly yes
+replicaof 127.0.0.1 6380
+requirepass "a secret with spaces"
+```
+
+The precedence is the built-in defaults, then the configuration file, then the command
+line: a flag given on the command line always wins over the file.
+
+`CONFIG REWRITE` writes the effective configuration back to the same file. The write is
+atomic (a temporary file in the same directory, flushed to disk, then renamed), the mode
+of the file is kept, and the comments of the original file are not preserved. The
+`INFO server` section reports the path in `config_file`.
+
+A file that holds a password must not be readable by anyone else: the server refuses to
+start when such a file is group- or world-readable. Use `chmod 600`, or keep the password
+in a `--requirepass-file` or `--masterauth-file` instead.
+
+An unknown directive, a bad value or a syntax error stops the server at startup; the
+message names the file and the line.
+
 ### Informational
 
 | Flag | Description |
 |---|---|
+| `--config PATH` | none | Read the settings from a configuration file. A flag given on the command line overrides the file. |
 | `--healthcheck` | Connect to the local port, send `PING` and exit non-zero unless a RESP reply arrives. Used as the container health check; `CHILUX_HEALTHCHECK_PORT`/`CHILUX_HEALTHCHECK_BIND` override the probe target. |
 | `--enable-debug-command` | Allow blocking `DEBUG` subcommands such as `DEBUG SLEEP`. Off by default; `DEBUG SLEEP 0` is always accepted. |
 | `-h`, `--help` | Print the help text and exit. |

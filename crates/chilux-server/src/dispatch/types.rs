@@ -521,6 +521,8 @@ pub struct Db {
     pub(super) logging: AtomicBool,
     /// Reject writes while this server follows a master.
     pub(super) replica_read_only: AtomicBool,
+    /// The configuration the server was started with, used by `CONFIG REWRITE`.
+    pub(super) startup_config: std::sync::Mutex<Option<crate::config::Config>>,
 }
 
 /// Previous scrape used to derive `instantaneous_*` values.

@@ -72,7 +72,8 @@ reproducibility requirements.
 ## Configuration
 
 chilux is configured through command-line flags. Both `--flag value` and `--flag=value` are
-accepted.
+accepted. `--config PATH` reads the same settings from a file in the Redis layout
+(`keyword value` per line); a flag given on the command line overrides the file.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -107,6 +108,7 @@ accepted.
 | `--max-replicas N` | `64` | Maximum number of attached replicas |
 | `--repl-max-fullsync N` | `4` | Maximum number of concurrent full synchronisations |
 | `--repl-pending-limit SIZE` | the backlog size | Bytes buffered for a replica that is still synchronising |
+| `--config PATH` | none | Read the settings from a configuration file; command-line flags win |
 | `--healthcheck` | off | Probe the local listener and exit; used as the container health check |
 
 Run `chilux --help` for the complete list. See

@@ -73,7 +73,7 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
          atomicvar_api:atomic-builtin\r\nprocess_id:{}\r\nprocess_supervised:no\r\n\
          run_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\n\
          uptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nlru_clock:{}\r\n\
-         executable:{}\r\nconfig_file:\r\nio_threads_active:{}\r\n",
+         executable:{}\r\nconfig_file:{}\r\nio_threads_active:{}\r\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -87,6 +87,9 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
         uptime / 86_400,
         lru_clock,
         executable,
+        db.config_file()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
         u8::from(db.threads() > 1),
     );
 
