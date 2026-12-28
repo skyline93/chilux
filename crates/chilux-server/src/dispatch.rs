@@ -27,7 +27,10 @@ use crate::replication::{PsyncRequest, Replication};
 use crate::slowlog::Slowlog;
 
 mod admin;
+mod client_cmds;
+mod command_info;
 mod commands;
+mod config_cmds;
 mod db;
 mod info;
 mod results;
@@ -35,7 +38,10 @@ mod types;
 mod util;
 
 use admin::*;
+use client_cmds::*;
+use command_info::*;
 use commands::*;
+use config_cmds::*;
 use info::*;
 pub use results::*;
 pub use types::*;
