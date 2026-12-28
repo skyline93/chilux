@@ -142,7 +142,12 @@ pub fn bind_unix_std(path: &Path, mode: u32) -> io::Result<std::os::unix::net::U
         // Read the umask without changing it, then apply it the way Redis does.
         let old = unsafe { libc::umask(0) };
         unsafe { libc::umask(old) };
-        0o777u32 & !u32::from(old)
+        // `mode_t` is u32 on Linux and u16 on macOS; `u32::from` is only
+        // "useless" on one of them.
+        #[allow(clippy::useless_conversion)]
+        {
+            0o777u32 & !u32::from(old)
+        }
     } else {
         mode
     };

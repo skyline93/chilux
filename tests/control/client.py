@@ -277,7 +277,9 @@ def main() -> int:
         print("client: killing by identifier")
         victim = Client(port)
         clients.append(victim)
-        victim_id = parse_list(admin.command("CLIENT", "LIST"))[-1]["id"]
+        # Ask the connection itself: in shared mode the acceptor may not have
+        # registered it yet when the listing runs.
+        victim_id = str(victim.command("CLIENT", "ID"))
         check(
             "CLIENT KILL ID answers the number killed",
             admin.command("CLIENT", "KILL", "ID", victim_id) == 1,

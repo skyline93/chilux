@@ -19,8 +19,6 @@ impl AcceptListener {
     }
 }
 
-/// Data-plane event loop. In single-threaded mode it accepts itself; in shared mode it takes connections from the inbox.
-
 impl Server {
     pub(super) fn arm_accept(&mut self) {
         for index in 0..self.listeners.len() {

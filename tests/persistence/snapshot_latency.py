@@ -191,10 +191,20 @@ def main() -> int:
         started = time.time()
         server = start(args.bin, port, directory, args.threads)
         restore_seconds = time.time() - started
-        restored = Resp(port, timeout=30)
-        dbsize = restored.command("DBSIZE")
-        print(f"restore: {restore_seconds:.2f}s, dbsize={dbsize}")
-        restored.close()
+        try:
+            restored = Resp(port, timeout=30)
+            dbsize = restored.command("DBSIZE")
+            print(f"restore: {restore_seconds:.2f}s, dbsize={dbsize}")
+            restored.close()
+        except Exception:
+            if server.poll() is not None:
+                err = server.stderr.read().decode("utf-8", "replace")
+                print(f"restored server exited with {server.returncode}:\n{err}", file=sys.stderr)
+            else:
+                kill(server)
+                err = server.stderr.read().decode("utf-8", "replace")
+                print(f"restored server did not answer; stderr:\n{err}", file=sys.stderr)
+            raise
         return 0
     finally:
         for client in (data, probe_client, control):
