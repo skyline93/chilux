@@ -228,6 +228,13 @@ def one_iteration(binary: str, policy: str, threads: int, index: int) -> str | N
                 if killed_at - stamp > 1.2 and key not in restored:
                     return f"{key} lost {killed_at - stamp:.2f}s before the kill"
         return None
+    except Exception:
+        if process is not None:
+            kill(process)
+            err = process.stderr.read().decode("utf-8", "replace")
+            if err:
+                print(f"server stderr:\n{err}", file=sys.stderr)
+        raise
     finally:
         if client is not None:
             client.close()

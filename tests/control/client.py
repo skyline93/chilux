@@ -335,6 +335,9 @@ def main() -> int:
         print("client: killing everything including the caller")
         extra = Client(port)
         clients.append(extra)
+        # Wait until the server has accepted it: a connection that is still in
+        # the accept queue is not in the registry yet and would survive the kick.
+        extra.command("PING")
         # SKIPME no also kills the caller; the reply is still written first.
         try:
             reply = admin.command("CLIENT", "KILL", "TYPE", "normal", "SKIPME", "no")

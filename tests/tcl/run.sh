@@ -35,19 +35,27 @@ if ! command -v tclsh >/dev/null 2>&1; then
   exit 2
 fi
 
-if [[ ! -d "$SRC" ]]; then
+if [[ ! -f "$SRC/tests/test_helper.tcl" ]]; then
+  # A cache directory can be left half-populated (a cancelled extraction or a
+  # restored CI cache); start from a clean extraction.
+  rm -rf "$SRC"
   mkdir -p "$CACHE"
   archive="$CACHE/redis-$REDIS_VERSION.tar.gz"
-  if [[ ! -f "$archive" ]]; then
+  verify() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      echo "$REDIS_SHA256  $archive" | sha256sum -c - >/dev/null 2>&1
+    else
+      echo "$REDIS_SHA256  $archive" | shasum -a 256 -c - >/dev/null 2>&1
+    fi
+  }
+  if [[ ! -f "$archive" ]] || ! verify; then
     echo "fetching Redis $REDIS_VERSION test suite"
+    rm -f "$archive"
     curl -fsSL --retry 3 -o "$archive" \
       "https://github.com/redis/redis/archive/refs/tags/$REDIS_VERSION.tar.gz"
+    verify
   fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    echo "$REDIS_SHA256  $archive" | sha256sum -c - >/dev/null
-  else
-    echo "$REDIS_SHA256  $archive" | shasum -a 256 -c - >/dev/null
-  fi
+  rm -rf "$SRC"
   tar -xzf "$archive" -C "$CACHE"
 fi
 
