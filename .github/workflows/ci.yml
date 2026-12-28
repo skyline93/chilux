@@ -69,6 +69,31 @@ jobs:
       - name: Run client smoke tests
         run: tests/clients/run.sh
 
+  tcl:
+    name: upstream redis tests (tcl subset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Install tcl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tcl
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # Fetches the pinned Redis 7.2.5 test suite and runs the subset whose
+      # commands chilux implements; see docs/compatibility.md.
+      - name: Upstream Redis TCL subset
+        run: tests/tcl/run.sh
+
   persistence:
     name: persistence and replication
     runs-on: ubuntu-latest

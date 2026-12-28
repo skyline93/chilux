@@ -32,6 +32,12 @@ modes you fixed.
 - Reuse existing helpers (`Db` methods, `Writer`, `Conn`) rather than adding a
   parallel path.
 
+## Compatibility
+
+The upstream Redis test subset (`tests/tcl/run.sh`) must stay green; see
+[docs/compatibility.md](docs/compatibility.md) for the units it runs and the skip
+list.
+
 ## Benchmarks and performance claims
 
 - Reproduce numbers yourself; never cite published or third-party results.

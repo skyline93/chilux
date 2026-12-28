@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Stand-in for `src/redis-server` in the upstream Redis test suite.
+#
+# The harness starts a server as `src/redis-server <config-file>` and reads
+# its stdout for the startup markers. This shim translates the test
+# configuration to chilux flags, prints the two markers, and replaces itself
+# with chilux so the PID the harness waits on is the chilux process.
+set -euo pipefail
+
+CONF="${1:?config file path required}"
+CHILUX="${CHILUX_BIN:-chilux}"
+
+if ! command -v "$CHILUX" >/dev/null 2>&1 && [[ ! -x "$CHILUX" ]]; then
+  echo "redis-server shim: chilux binary not found: $CHILUX (build it or set CHILUX_BIN)" >&2
+  exit 1
+fi
+
+ARGS=()
+while IFS= read -r line; do
+  case "$line" in
+    ''|'#'*) continue ;;
+  esac
+  key="${line%% *}"
+  value="${line#* }"
+  # The harness writes values unquoted or quoted with single/double quotes.
+  value="${value#\'}"; value="${value%\'}"
+  value="${value#\"}"; value="${value%\"}"
+  case "$key" in
+    port|bind|dir|dbfilename|appendfilename|appendfsync|requirepass|masterauth|maxmemory|maxmemory-policy|timeout|unixsocket)
+      ARGS+=("--$key" "$value") ;;
+    appendonly)
+      ARGS+=("--appendonly" "$value") ;;
+    replicaof)
+      # `replicaof host port` becomes the two-argument flag.
+      read -r host port <<< "$value"
+      if [[ -n "${port:-}" ]]; then ARGS+=("--replicaof" "$host" "$port"); fi ;;
+  esac
+done < "$CONF"
+
+# The harness waits for these two markers on stdout.
+echo "$(date '+%d %b %Y %H:%M:%S.000') * PID: $$ Server initialized"
+echo "$(date '+%d %b %Y %H:%M:%S.000') * Ready to accept connections tcp"
+exec "$CHILUX" "${ARGS[@]}"

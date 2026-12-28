@@ -1,0 +1,34 @@
+/operation should update encoding
+INCR fails against a key holding a list
+INCR uses shared objects in the 0-9999 range
+INCR can modify objects in-place
+INCRBYFLOAT against non existing key
+INCRBYFLOAT against key originally set with SET
+INCRBYFLOAT over 32bit value
+INCRBYFLOAT over 32bit value with over 32bit increment
+INCRBYFLOAT fails against key with spaces (left)
+INCRBYFLOAT fails against key with spaces (right)
+INCRBYFLOAT fails against key with spaces (both)
+INCRBYFLOAT fails against a key holding a list
+INCRBYFLOAT does not allow NaN or Infinity
+INCRBYFLOAT decrement
+string to double with null terminator
+No negative zero
+All TTL in commands are propagated as absolute timestamp in replication stream
+All time-to-live(TTL) in commands are propagated as absolute timestamp in milliseconds in AOF
+EXPIRE - write on expire should work
+EXPIRE with big integer overflows when converted to milliseconds
+EXPIRE with unsupported options
+EXPIRETIME returns absolute expiration time in seconds
+For all replicated TTL-related commands, absolute expire times are identical on primary and replica
+GETEX propagate as to replica as PERSIST, DEL, or nothing
+GETEX use of PERSIST option should remove TTL after loadaof
+PEXPIRE with big integer overflow when basetime is added
+PEXPIRETIME returns absolute expiration time in milliseconds
+RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC
+Redis should not propagate the read command on lazy expire
+SCAN: Lazy-expire should not be wrapped in MULTI/EXEC
+SET - use KEEPTTL option, TTL should not be removed after loadaof
+TTL / PTTL / EXPIRETIME / PEXPIRETIME return -1 if key has no expire
+TTL / PTTL / EXPIRETIME / PEXPIRETIME return -2 if key does not exit
+expired key which is created in writeable replicas should be deleted by active expiry
