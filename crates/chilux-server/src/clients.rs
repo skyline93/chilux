@@ -52,6 +52,22 @@ pub struct ClientEntry {
     pub waker: Waker,
 }
 
+/// The fields that change while a connection is open, as one update.
+pub struct ClientUpdate<'a> {
+    /// The name set by `CLIENT SETNAME`.
+    pub name: Option<&'a [u8]>,
+    /// The command the connection ran last.
+    pub last_cmd: &'a [u8],
+    /// The protocol version of the connection.
+    pub resp: u8,
+    /// Bytes waiting to be read.
+    pub input_len: usize,
+    /// Bytes waiting to be written.
+    pub output_len: usize,
+    /// Milliseconds since the process started.
+    pub now_ms: u64,
+}
+
 /// A snapshot of one connection, taken for `CLIENT LIST`.
 #[derive(Debug, Clone)]
 pub struct ClientSnapshot {
@@ -137,37 +153,25 @@ impl ClientRegistry {
     }
 
     /// Update the fields that changed.
-    pub fn update(
-        &self,
-        id: u64,
-        name: Option<&[u8]>,
-        last_cmd: &[u8],
-        resp: u8,
-        input_len: usize,
-        output_len: usize,
-        now_ms: u64,
-    ) {
+    pub fn update(&self, id: u64, update: &ClientUpdate<'_>) {
         let entries = self.entries.lock().expect("client registry poisoned");
         let Some(entry) = entries.get(&id) else {
             return;
         };
         let mut meta = entry.meta.lock().expect("client meta poisoned");
-        if let Some(name) = name {
+        if let Some(name) = update.name {
             meta.name = name.to_vec();
         }
-        meta.last_cmd = last_cmd.to_vec();
-        meta.last_active_ms = now_ms;
-        meta.resp = resp;
-        meta.input_len = input_len;
-        meta.output_len = output_len;
+        meta.last_cmd = update.last_cmd.to_vec();
+        meta.last_active_ms = update.now_ms;
+        meta.resp = update.resp;
+        meta.input_len = update.input_len;
+        meta.output_len = update.output_len;
     }
 
     /// The number of registered connections.
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .expect("client registry poisoned")
-            .len()
+        self.entries.lock().expect("client registry poisoned").len()
     }
 
     /// Whether no connection is registered.
@@ -274,10 +278,7 @@ impl KillFilter {
                 return false;
             }
         }
-        if self.skip_me && entry.id == self.self_id {
-            return false;
-        }
-        true
+        !(self.skip_me && entry.id == self.self_id)
     }
 }
 

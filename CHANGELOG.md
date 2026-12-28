@@ -44,6 +44,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `BGREWRITEAOF` rewrites the journal from the live data set, with the
   automatic thresholds `auto-aof-rewrite-percentage` and
   `auto-aof-rewrite-min-size`, and the rewrite state in `INFO persistence`.
+- Snapshots are written in format version 2, with the replication id, epoch,
+  stream offset and journal watermark in the header; version 1 files are still
+  read.
 
 ### Fixed
 

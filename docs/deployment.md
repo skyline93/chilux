@@ -194,3 +194,11 @@ runtime-settable with `CONFIG SET`.
 For a cold backup, take a snapshot with `BGSAVE` and wait for `rdb_bgsave_in_progress:0`,
 copy `dump.chlx` out of `--dir`, and restore by starting a server with that file and no
 journal (when a journal exists it is authoritative).
+
+Snapshots are written in format version 2, whose header records the replication id, the
+epoch (`0` until epochs are used), the replication stream offset and the journal watermark
+at the time of the snapshot. Version 1 files, written by earlier builds, are read
+directly with those fields as zero and are rewritten as version 2 by the next `SAVE` or
+`BGSAVE`. A version 2 snapshot cannot be read by a build that only knows version 1; to go
+back to one, restore the data with this build and export it into a snapshot with that
+build.

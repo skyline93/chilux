@@ -720,15 +720,17 @@ impl Server {
         if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
             self.db.clients().update(
                 client.ctx.id,
-                Some(&client.ctx.name),
-                &client.ctx.last_cmd,
-                match client.ctx.version {
-                    chilux_proto::RespVersion::V2 => 2,
-                    chilux_proto::RespVersion::V3 => 3,
+                &crate::clients::ClientUpdate {
+                    name: Some(&client.ctx.name),
+                    last_cmd: &client.ctx.last_cmd,
+                    resp: match client.ctx.version {
+                        chilux_proto::RespVersion::V2 => 2,
+                        chilux_proto::RespVersion::V3 => 3,
+                    },
+                    input_len: client.ctx.rbuf_len,
+                    output_len: client.ctx.wbuf_len,
+                    now_ms: self.db.now_ms(),
                 },
-                client.ctx.rbuf_len,
-                client.ctx.wbuf_len,
-                self.db.now_ms(),
             );
         }
         if !ok {

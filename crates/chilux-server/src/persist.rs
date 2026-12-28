@@ -30,8 +30,14 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"CHLXSNP1";
 const SNAPSHOT_END: &[u8; 8] = b"CHLXEND1";
 /// Journal file magic.
 const AOF_MAGIC: &[u8; 8] = b"CHLXAOF1";
-/// On-disk format version; bump when the record encoding changes.
+/// On-disk format version of the journal; bump when the record encoding changes.
 const FORMAT_VERSION: u32 = 1;
+/// Snapshot format version: 2 adds the replication and journal metadata after the
+/// fixed header. Version 1 files are still read.
+const SNAPSHOT_VERSION: u32 = 2;
+/// Bytes of the snapshot metadata block: replication id, epoch, stream offset and
+/// journal watermark.
+const SNAPSHOT_METADATA_LEN: usize = 40 + 8 + 8 + 8;
 /// Largest accepted journal batch or snapshot section. A corrupt length must not make the
 /// loader allocate unbounded memory.
 pub const MAX_SECTION_LEN: usize = 512 * 1024 * 1024;
@@ -383,11 +389,7 @@ impl Persistence {
 
     /// Whether the automatic rewrite threshold has been reached.
     pub fn rewrite_due(&self) -> bool {
-        if self
-            .status
-            .aof_rewrite_in_progress
-            .load(Ordering::Acquire)
-        {
+        if self.status.aof_rewrite_in_progress.load(Ordering::Acquire) {
             return false;
         }
         let current = self.aof_current_size();
@@ -418,8 +420,7 @@ impl Persistence {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "an append-only rewrite is already running",
             ));
         }
@@ -457,11 +458,7 @@ impl Persistence {
         result
     }
 
-    fn rewrite_aof_inner(
-        &self,
-        aof_tx: &Sender<JournalMsg>,
-        db: &Arc<Db>,
-    ) -> io::Result<u64> {
+    fn rewrite_aof_inner(&self, aof_tx: &Sender<JournalMsg>, db: &Arc<Db>) -> io::Result<u64> {
         // 1. Pause the writer so the journal on disk matches memory.
         let (pause_tx, pause_rx) = crossbeam_channel::bounded(1);
         aof_tx
@@ -568,9 +565,10 @@ pub fn start(db: &Arc<Db>, cfg: PersistConfig) -> io::Result<Arc<Persistence>> {
         .spawn(move || pump(rx, pump_aof, repl_pump, pump_tx))?;
 
     let durable = cfg.appendfsync == FsyncPolicy::Always && cfg.appendonly;
-    status
-        .aof_base_size
-        .store(cfg.aof_path().metadata().map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+    status.aof_base_size.store(
+        cfg.aof_path().metadata().map(|m| m.len()).unwrap_or(0),
+        Ordering::Relaxed,
+    );
     let persistence = Arc::new(Persistence {
         cfg,
         status,
@@ -866,9 +864,11 @@ fn write_and_sync(
         record_aof_failure(status, &message);
         return Err(message);
     }
-    status.aof_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-    let sync_needed =
-        policy == FsyncPolicy::Always || (policy == FsyncPolicy::EverySec && last_sync.elapsed().as_millis() >= 900);
+    status
+        .aof_bytes
+        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    let sync_needed = policy == FsyncPolicy::Always
+        || (policy == FsyncPolicy::EverySec && last_sync.elapsed().as_millis() >= 900);
     if sync_needed {
         match file.sync_data() {
             Ok(()) => {
@@ -1165,8 +1165,49 @@ pub struct SnapshotSection {
 pub struct Snapshot {
     /// Created-at Unix milliseconds.
     pub created_unix_ms: u64,
+    /// Replication id of the lineage the snapshot was taken from.
+    pub replid: String,
+    /// Replication epoch (`0` until epochs are used).
+    pub epoch: u64,
+    /// Replication stream offset at the time of the snapshot.
+    pub offset: u64,
+    /// Bytes written to the journal at the time of the snapshot.
+    pub aof_watermark: u64,
     /// Shard sections.
     pub sections: Vec<SnapshotSection>,
+}
+
+/// The metadata block of a version 2 snapshot header.
+fn encode_metadata(db: &Db) -> [u8; SNAPSHOT_METADATA_LEN] {
+    let mut out = [0u8; SNAPSHOT_METADATA_LEN];
+    let replid = db
+        .replication()
+        .map(|replication| replication.replid())
+        .unwrap_or_default();
+    let bytes = replid.as_bytes();
+    let n = bytes.len().min(40);
+    out[..n].copy_from_slice(&bytes[..n]);
+    let offset = db
+        .replication()
+        .map_or(0, |replication| replication.offset());
+    let watermark = db
+        .persistence()
+        .map_or(0, |persistence| persistence.aof_current_size());
+    out[40..48].copy_from_slice(&0u64.to_le_bytes());
+    out[48..56].copy_from_slice(&offset.to_le_bytes());
+    out[56..64].copy_from_slice(&watermark.to_le_bytes());
+    out
+}
+
+/// Decode the metadata block of a version 2 snapshot header.
+fn decode_metadata(bytes: &[u8; SNAPSHOT_METADATA_LEN]) -> (String, u64, u64, u64) {
+    let replid = String::from_utf8_lossy(&bytes[..40])
+        .trim_end_matches('\0')
+        .to_owned();
+    let epoch = u64::from_le_bytes(bytes[40..48].try_into().expect("8 bytes"));
+    let offset = u64::from_le_bytes(bytes[48..56].try_into().expect("8 bytes"));
+    let watermark = u64::from_le_bytes(bytes[56..64].try_into().expect("8 bytes"));
+    (replid, epoch, offset, watermark)
 }
 
 /// Write a snapshot to `cfg.dir/cfg.dbfilename` via a temporary file and an atomic rename.
@@ -1186,9 +1227,10 @@ pub fn write_snapshot(db: &Db, cfg: &PersistConfig) -> io::Result<u64> {
             .open(&tmp)?;
         let mut out = BufWriter::new(file);
         out.write_all(SNAPSHOT_MAGIC)?;
-        out.write_all(&FORMAT_VERSION.to_le_bytes())?;
+        out.write_all(&SNAPSHOT_VERSION.to_le_bytes())?;
         out.write_all(&(shards as u32).to_le_bytes())?;
         out.write_all(&now.to_le_bytes())?;
+        out.write_all(&encode_metadata(db))?;
 
         // Without a journal that is replayed on restart the snapshot is the
         // only durability, so it must be a real point in time: stream every
@@ -1296,11 +1338,15 @@ pub fn load_snapshot_file(path: &Path, db: &Db) -> io::Result<u64> {
         ));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
-    if version != FORMAT_VERSION {
+    if version != 1 && version != SNAPSHOT_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported snapshot format version {version}"),
         ));
+    }
+    if version >= 2 {
+        let mut metadata = [0u8; SNAPSHOT_METADATA_LEN];
+        rd.read_exact(&mut metadata)?;
     }
     let shards = u32::from_le_bytes(header[12..16].try_into().expect("4 bytes")) as usize;
     if shards == 0 || shards > 1_000_000 {
@@ -1374,12 +1420,19 @@ pub fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
         ));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
-    if version != FORMAT_VERSION {
+    if version != 1 && version != SNAPSHOT_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported snapshot format version {version}"),
         ));
     }
+    let (replid, epoch, offset, aof_watermark) = if version >= 2 {
+        let mut metadata = [0u8; SNAPSHOT_METADATA_LEN];
+        rd.read_exact(&mut metadata)?;
+        decode_metadata(&metadata)
+    } else {
+        (String::new(), 0, 0, 0)
+    };
     let shards = u32::from_le_bytes(header[12..16].try_into().expect("4 bytes")) as usize;
     let created_unix_ms = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
     if shards == 0 || shards > 1_000_000 {
@@ -1432,6 +1485,10 @@ pub fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
     }
     Ok(Snapshot {
         created_unix_ms,
+        replid,
+        epoch,
+        offset,
+        aof_watermark,
         sections,
     })
 }
@@ -1658,6 +1715,65 @@ mod tests {
             assert_eq!(Record::decode(&mut input), Some(record));
             assert!(input.is_empty());
         }
+    }
+
+    #[test]
+    fn snapshot_writes_the_version_two_metadata() {
+        let tmp = TempDir::new("snapshot-v2");
+        let cfg = tmp.config(false);
+        let db = Db::new(0);
+        db.tick();
+        db.set(b"k", b"v", 0).expect("set");
+        write_snapshot(&db, &cfg).expect("snapshot");
+        let raw = fs::read(cfg.snapshot_path()).expect("read");
+        let version = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+        assert_eq!(version, 2, "new snapshots are written in version 2");
+        let snapshot = read_snapshot(&cfg.snapshot_path()).expect("read");
+        assert_eq!(snapshot.epoch, 0);
+        assert_eq!(snapshot.offset, 0);
+        // The database has no replication or journal attached in this test.
+        assert_eq!(snapshot.replid, "");
+        assert_eq!(snapshot.aof_watermark, 0);
+    }
+
+    #[test]
+    fn a_version_one_snapshot_is_still_read() {
+        let tmp = TempDir::new("snapshot-v1");
+        let cfg = tmp.config(false);
+        // Build a version 1 file by hand: no metadata block after the fixed header.
+        let section = SnapshotSection {
+            shard: 0,
+            next_seq: 1,
+            records: vec![(b"old".to_vec(), b"value".to_vec(), 0)],
+        };
+        let payload = encode_section_payload(&section);
+        let mut file = Vec::new();
+        file.extend_from_slice(SNAPSHOT_MAGIC);
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&42u64.to_le_bytes());
+        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(&crc32c(&payload).to_le_bytes());
+        file.extend_from_slice(&payload);
+        file.extend_from_slice(SNAPSHOT_END);
+        file.extend_from_slice(&1u64.to_le_bytes());
+        fs::write(cfg.snapshot_path(), &file).expect("write");
+
+        let snapshot = read_snapshot(&cfg.snapshot_path()).expect("read v1");
+        assert_eq!(snapshot.created_unix_ms, 42);
+        assert_eq!(snapshot.replid, "");
+        assert_eq!(snapshot.epoch, 0);
+        assert_eq!(snapshot.offset, 0);
+        assert_eq!(snapshot.aof_watermark, 0);
+        assert_eq!(snapshot.sections.len(), 1);
+
+        let restored = Db::new(0);
+        let loaded = load_snapshot_file(&cfg.snapshot_path(), &restored).expect("load v1");
+        assert_eq!(loaded, 1);
+        assert_eq!(
+            restored.get(b"old").map(|v| v.value().to_vec()),
+            Some(b"value".to_vec())
+        );
     }
 
     #[test]

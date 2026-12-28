@@ -185,10 +185,28 @@ pub(super) fn cmd_client(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
             return arity(w, "client|info");
         }
         let snapshot = db.clients().snapshot(db.now_ms());
-        let Some(entry) = snapshot.iter().find(|entry| entry.id == ctx.id) else {
-            return w.error(b"ERR The client is not registered");
+        let line = match snapshot.iter().find(|entry| entry.id == ctx.id) {
+            Some(entry) => client_line(entry),
+            // A context that was never registered, as in unit tests, is still
+            // described from its own fields.
+            None => client_line(&crate::clients::ClientSnapshot {
+                id: ctx.id,
+                addr: ctx.peer.clone(),
+                laddr: ctx.local.clone(),
+                fd: ctx.fd,
+                name: ctx.name.clone(),
+                age: ctx.created.elapsed().as_secs(),
+                idle: ctx.last_active.elapsed().as_secs(),
+                last_cmd: ctx.last_cmd.clone(),
+                resp: match ctx.version {
+                    RespVersion::V2 => 2,
+                    RespVersion::V3 => 3,
+                },
+                input_len: ctx.rbuf_len,
+                output_len: ctx.wbuf_len,
+            }),
         };
-        w.bulk(client_line(entry).as_bytes());
+        w.bulk(line.as_bytes());
     } else if eq(sub, b"list") {
         if cmd.len() < 2 {
             return arity(w, "client|list");
@@ -421,7 +439,9 @@ fn command_spec(name: &str) -> Option<(i64, i64, i64, i64)> {
         "select" => (2, 0, 0, 0),
         "flushdb" | "flushall" => (-1, 0, 0, 0),
         "command" | "config" | "client" | "slowlog" | "info" | "debug" => (-1, 0, 0, 0),
-        "dbsize" | "save" | "bgsave" | "lastsave" | "randomkey" | "reset" => (1, 0, 0, 0),
+        "dbsize" | "save" | "bgsave" | "bgrewriteaof" | "lastsave" | "randomkey" | "reset" => {
+            (1, 0, 0, 0)
+        }
         "keys" | "scan" => (-1, 0, 0, 0),
         "psync" | "replicaof" | "slaveof" => (3, 0, 0, 0),
         "replconf" => (-1, 0, 0, 0),
@@ -689,7 +709,11 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                     return not_an_integer(w);
                 };
                 if value < 0 {
-                    return invalid_config(w, "auto-aof-rewrite-percentage", value.to_string().as_bytes());
+                    return invalid_config(
+                        w,
+                        "auto-aof-rewrite-percentage",
+                        value.to_string().as_bytes(),
+                    );
                 }
                 actions.push(Action::AutoRewritePercentage(value as u64));
             } else if eq(name, b"auto-aof-rewrite-min-size") {

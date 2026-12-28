@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
 use chilux_proto::RespVersion;
+use crossbeam_channel::Receiver;
 
 use mio::net::TcpListener;
 
@@ -582,15 +582,17 @@ impl Server {
         client.ctx.wbuf_cap = client.conn.output_capacity();
         self.db.clients().update(
             client.ctx.id,
-            Some(&client.ctx.name),
-            &client.ctx.last_cmd,
-            match client.ctx.version {
-                RespVersion::V2 => 2,
-                RespVersion::V3 => 3,
+            &crate::clients::ClientUpdate {
+                name: Some(&client.ctx.name),
+                last_cmd: &client.ctx.last_cmd,
+                resp: match client.ctx.version {
+                    RespVersion::V2 => 2,
+                    RespVersion::V3 => 3,
+                },
+                input_len: client.ctx.rbuf_len,
+                output_len: client.ctx.wbuf_len,
+                now_ms: self.db.now_ms(),
             },
-            client.ctx.rbuf_len,
-            client.ctx.wbuf_len,
-            self.db.now_ms(),
         );
         let psync = client.ctx.psync.take();
         if let Some(req) = psync {
