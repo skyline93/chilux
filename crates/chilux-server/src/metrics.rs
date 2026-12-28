@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::dispatch::Db;
@@ -347,6 +348,152 @@ fn body(db: &Db) -> String {
         "Commands currently in the slow log.",
         db.slowlog_len(),
     );
+
+    // The replication families are always exposed, so a scrape sees the same
+    // series whether or not replication is configured.
+    let replication = db.replication();
+    let replicas = replication.map(|replication| replication.replica_info());
+    let replicas = replicas.as_deref().unwrap_or(&[]);
+    let master_offset = replication.map_or(0, |replication| replication.offset());
+    let slave_offset = replication.map_or(0, |replication| replication.slave_offset());
+    let link_up = replication.is_some_and(|replication| replication.link_up());
+    let max_lag = replicas
+        .iter()
+        .map(|replica| master_offset.saturating_sub(replica.ack_offset))
+        .max()
+        .unwrap_or(0);
+    let last_ack = replicas
+        .iter()
+        .map(|replica| replica.last_ack_ms)
+        .max()
+        .unwrap_or(0);
+    let last_ack_seconds = if last_ack == 0 {
+        0
+    } else {
+        crate::persist::wall_now_ms_u64().saturating_sub(last_ack) / 1000
+    };
+    gauge(
+        &mut out,
+        "chilux_replication_connected_replicas",
+        "Replicas attached to this master.",
+        replicas.len(),
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_link_up",
+        "Whether the link to the master is up.",
+        u8::from(link_up),
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_master_offset_bytes",
+        "Byte offset of the replication stream.",
+        master_offset,
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_slave_offset_bytes",
+        "Byte offset applied from the master.",
+        slave_offset,
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_max_lag_bytes",
+        "Largest byte distance between the master and a replica.",
+        max_lag,
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_last_ack_seconds",
+        "Seconds since the last replica acknowledgement.",
+        last_ack_seconds,
+    );
+    counter(
+        &mut out,
+        "chilux_replication_sync_full_total",
+        "Full synchronisations started.",
+        replication.map_or(0, |replication| {
+            replication.stats.sync_full.load(Ordering::Relaxed)
+        }),
+    );
+    counter(
+        &mut out,
+        "chilux_replication_sync_partial_ok_total",
+        "Partial synchronisations that succeeded.",
+        replication.map_or(0, |replication| {
+            replication.stats.sync_partial_ok.load(Ordering::Relaxed)
+        }),
+    );
+    counter(
+        &mut out,
+        "chilux_replication_sync_partial_err_total",
+        "Partial synchronisations that could not be served.",
+        replication.map_or(0, |replication| {
+            replication.stats.sync_partial_err.load(Ordering::Relaxed)
+        }),
+    );
+    counter(
+        &mut out,
+        "chilux_replication_apply_errors_total",
+        "Streamed commands that could not be applied.",
+        replication.map_or(0, |replication| {
+            replication.stats.apply_errors.load(Ordering::Relaxed)
+        }),
+    );
+    counter(
+        &mut out,
+        "chilux_replication_reconnects_total",
+        "Connection attempts towards the master.",
+        replication.map_or(0, |replication| {
+            replication.stats.reconnects.load(Ordering::Relaxed)
+        }),
+    );
+
+    // The persistence families are always exposed, so a scrape sees the same
+    // series whether or not a journal is configured.
+    let persistence = db.persistence();
+    let aof_enabled = persistence.is_some_and(|p| p.status.aof_enabled.load(Ordering::Relaxed));
+    let aof_ok = persistence.is_some_and(|p| p.status.aof_ok.load(Ordering::Relaxed));
+    let aof_bytes = persistence.map_or(0, |p| p.status.aof_bytes.load(Ordering::Relaxed));
+    let aof_errors = persistence.map_or(0, |p| p.status.aof_write_errors.load(Ordering::Relaxed));
+    let last_save_unix = persistence.map_or(0, |p| p.status.last_save_unix.load(Ordering::Relaxed));
+    let last_save_ms = persistence.map_or(0, |p| p.status.last_save_ms.load(Ordering::Relaxed));
+    gauge(
+        &mut out,
+        "chilux_persistence_aof_enabled",
+        "Whether the append-only journal is enabled.",
+        u8::from(aof_enabled),
+    );
+    gauge(
+        &mut out,
+        "chilux_persistence_aof_current_size_bytes",
+        "Bytes written to the append-only journal.",
+        aof_bytes,
+    );
+    gauge(
+        &mut out,
+        "chilux_persistence_aof_last_write_ok",
+        "Whether the last journal write succeeded.",
+        u8::from(aof_ok),
+    );
+    gauge(
+        &mut out,
+        "chilux_persistence_last_save_timestamp_seconds",
+        "Unix time of the last successful snapshot.",
+        last_save_unix,
+    );
+    gauge(
+        &mut out,
+        "chilux_persistence_last_save_duration_seconds",
+        "Duration of the last snapshot.",
+        last_save_ms / 1000,
+    );
+    counter(
+        &mut out,
+        "chilux_persistence_aof_write_errors_total",
+        "Journal writes that failed.",
+        aof_errors,
+    );
     out.push_str("# HELP chilux_mem_allocator_info Active global allocator.\n");
     out.push_str("# TYPE chilux_mem_allocator_info gauge\n");
     out.push_str(&format!(
@@ -405,6 +552,8 @@ mod tests {
         assert!(body.contains("chilux_up 1"));
         assert!(body.contains("chilux_build_info{version=\"0.1.0\""));
         assert!(body.contains("chilux_slowlog_length 0"));
+        assert!(body.contains("chilux_replication_connected_replicas 0"));
+        assert!(body.contains("chilux_persistence_aof_enabled 0"));
         assert!(body.contains("chilux_process_cpu_seconds_total{mode=\"user\"}"));
 
         let (status, _) = route(b"GET / HTTP/1.1\r\n\r\n", &db);

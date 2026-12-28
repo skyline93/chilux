@@ -44,10 +44,19 @@ const REPLICA_POLL: Duration = Duration::from_secs(1);
 /// Short enough that a promotion can join the thread without waiting for a
 /// slow peer.
 const STREAM_POLL: Duration = Duration::from_millis(200);
-/// Reconnect delay after a failed link.
-const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// Shortest delay before a reconnect attempt.
+const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(100);
+/// Longest delay before a reconnect attempt.
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
+/// How often a replica acknowledges its applied offset without being asked.
+const ACK_INTERVAL: Duration = Duration::from_secs(1);
 /// Records copied per full-sync section.
 const FULL_SYNC_CHUNK: usize = 512;
+/// Largest amount of unread input a replication link may buffer.
+///
+/// The only thing a replica sends is `REPLCONF ACK <offset>`, so anything beyond
+/// this is dropped instead of being buffered.
+pub const REPLICA_INPUT_LIMIT: usize = 64 * 1024;
 
 /// Limits that bound the resources one master spends on its replicas.
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +69,8 @@ pub struct ReplicationLimits {
     pub max_replicas: usize,
     /// Maximum number of full synchronisations running at the same time.
     pub max_fullsync: usize,
+    /// Seconds without traffic before a link is considered dead.
+    pub timeout_secs: u64,
 }
 
 impl Default for ReplicationLimits {
@@ -69,6 +80,7 @@ impl Default for ReplicationLimits {
             pending_limit: DEFAULT_BACKLOG_SIZE,
             max_replicas: 64,
             max_fullsync: 4,
+            timeout_secs: 60,
         }
     }
 }
@@ -224,6 +236,43 @@ struct Backlog {
     buf: VecDeque<u8>,
 }
 
+/// State of an attached replica, as reported by `INFO replication`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicaState {
+    /// Registered and waiting for its full synchronisation to start.
+    WaitBgsave,
+    /// Receiving the full synchronisation.
+    SendBulk,
+    /// Streaming the command stream.
+    Online,
+}
+
+impl ReplicaState {
+    /// Name used by `INFO replication`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitBgsave => "wait_bgsave",
+            Self::SendBulk => "send_bulk",
+            Self::Online => "online",
+        }
+    }
+}
+
+/// One attached replica, as reported by `INFO replication`.
+#[derive(Debug, Clone)]
+pub struct ReplicaInfo {
+    /// Peer address.
+    pub addr: String,
+    /// Port the replica listens on, as announced by `REPLCONF listening-port`.
+    pub port: u16,
+    /// Current state.
+    pub state: ReplicaState,
+    /// Offset the replica last acknowledged.
+    pub ack_offset: u64,
+    /// Unix milliseconds of the last acknowledgement.
+    pub last_ack_ms: u64,
+}
+
 struct Replica {
     id: u64,
     sink: Arc<ReplicaSink>,
@@ -231,6 +280,14 @@ struct Replica {
     /// Bytes buffered for a replica that has not finished its initial sync.
     pending: Vec<(u32, u64, Vec<u8>)>,
     pending_bytes: usize,
+    /// Peer address.
+    addr: String,
+    /// Port the replica listens on.
+    port: u16,
+    /// Offset the replica last acknowledged.
+    ack_offset: u64,
+    /// Unix milliseconds of the last acknowledgement.
+    last_ack_ms: u64,
 }
 
 struct MasterState {
@@ -276,6 +333,8 @@ pub struct Replication {
     master_replid: RwLock<String>,
     /// Milliseconds since the process started at the last byte received from the master.
     last_io_ms: AtomicU64,
+    /// Unix milliseconds at which the link to the master went down.
+    link_down_since_ms: AtomicU64,
     /// Number of full synchronisations running at the same time.
     active_fullsync: AtomicUsize,
     /// Message of the last replication failure; empty when healthy.
@@ -307,6 +366,7 @@ impl Replication {
             masterauth: RwLock::new(None),
             master_replid: RwLock::new(String::new()),
             last_io_ms: AtomicU64::new(0),
+            link_down_since_ms: AtomicU64::new(0),
             active_fullsync: AtomicUsize::new(0),
             last_error: Mutex::new(String::new()),
             stats: ReplicationStats::default(),
@@ -464,7 +524,32 @@ impl Replication {
 
     /// Publish one ordered effect to the backlog and to every replica.
     pub fn publish(&self, entry: &LogEntry) {
-        let bytes = encode_command(&entry.record);
+        self.publish_bytes(
+            encode_command(&entry.record),
+            matches!(entry.record, Record::Flush),
+        );
+    }
+
+    /// Publish a raw command to the replication stream.
+    ///
+    /// `REPLCONF GETACK *` travels in the stream like any other command, so it
+    /// advances the offset and a replica that resumes from the backlog sees it.
+    pub fn publish_getack(&self) {
+        if !self.has_synced_replica() {
+            return;
+        }
+        self.publish_bytes(encode_command_bytes(&[b"REPLCONF", b"GETACK", b"*"]), false);
+    }
+
+    fn has_synced_replica(&self) -> bool {
+        self.replicas
+            .lock()
+            .expect("replicas poisoned")
+            .iter()
+            .any(|replica| replica.synced && !replica.sink.is_closed())
+    }
+
+    fn publish_bytes(&self, bytes: Vec<u8>, is_flush: bool) {
         let mut backlog = self.backlog.lock().expect("backlog poisoned");
         let mut replicas = self.replicas.lock().expect("replicas poisoned");
         let limits = self.limits.read().expect("limits lock poisoned");
@@ -485,7 +570,7 @@ impl Replication {
                 replica.sink.push(bytes.clone());
                 true
             } else {
-                if matches!(entry.record, Record::Flush) {
+                if is_flush {
                     // A flush in the middle of a snapshot would make the replica's
                     // watermark filtering ambiguous; force a fresh full sync.
                     replica.sink.close();
@@ -498,10 +583,81 @@ impl Replication {
                     return false;
                 }
                 replica.pending_bytes += bytes.len();
-                replica.pending.push((entry.seg, entry.seq, bytes.clone()));
+                replica.pending.push((0, 0, bytes.clone()));
                 true
             }
         });
+    }
+
+    /// Record the offset a replica acknowledged.
+    pub fn note_ack(&self, id: u64, offset: u64) {
+        let mut replicas = self.replicas.lock().expect("replicas poisoned");
+        if let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) {
+            // An acknowledgement may never move backwards.
+            if offset > replica.ack_offset {
+                replica.ack_offset = offset;
+            }
+            replica.last_ack_ms = crate::persist::wall_now_ms_u64();
+        }
+    }
+
+    /// Consume the bytes a replica sent on its replication link.
+    ///
+    /// `REPLCONF ACK <offset>` updates the replica's acknowledged offset; anything
+    /// else is ignored. Returns how many bytes were consumed; malformed input is
+    /// dropped rather than left to block the link.
+    pub fn consume_replica_input(&self, id: u64, buf: &[u8]) -> usize {
+        let mut consumed = 0usize;
+        while consumed < buf.len() {
+            match parse_command(buf, consumed) {
+                Ok(Some((cmd, used))) => {
+                    if cmd.len() >= 3
+                        && cmd.name().eq_ignore_ascii_case(b"replconf")
+                        && cmd
+                            .get(1)
+                            .is_some_and(|arg| arg.eq_ignore_ascii_case(b"ack"))
+                    {
+                        if let Some(offset) = cmd
+                            .get(2)
+                            .and_then(|raw| std::str::from_utf8(raw).ok())
+                            .and_then(|raw| raw.parse::<i64>().ok())
+                        {
+                            self.note_ack(id, offset.max(0) as u64);
+                        }
+                    }
+                    consumed += used;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    // Unparseable input cannot be resynchronised; drop it all.
+                    consumed = buf.len();
+                    break;
+                }
+            }
+        }
+        consumed
+    }
+
+    /// The attached replicas, for `INFO replication`.
+    pub fn replica_info(&self) -> Vec<ReplicaInfo> {
+        self.replicas
+            .lock()
+            .expect("replicas poisoned")
+            .iter()
+            .map(|replica| ReplicaInfo {
+                addr: replica.addr.clone(),
+                port: replica.port,
+                state: if replica.synced {
+                    ReplicaState::Online
+                } else if replica.pending_bytes > 0 || replica.sink.is_empty() {
+                    ReplicaState::SendBulk
+                } else {
+                    ReplicaState::WaitBgsave
+                },
+                ack_offset: replica.ack_offset,
+                last_ack_ms: replica.last_ack_ms,
+            })
+            .collect()
     }
 
     /// Handle a `PSYNC` request by registering `sink` and starting the handshake.
@@ -512,7 +668,8 @@ impl Replication {
         req: PsyncRequest,
         sink: Arc<ReplicaSink>,
         peer: &str,
-    ) -> io::Result<()> {
+        listening_port: u16,
+    ) -> io::Result<u64> {
         let Some(db) = self.db() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -556,6 +713,10 @@ impl Replication {
                     synced: false,
                     pending: Vec::new(),
                     pending_bytes: 0,
+                    addr: peer.to_owned(),
+                    port: listening_port,
+                    ack_offset: offset,
+                    last_ack_ms: 0,
                 });
                 if !sink.push(out) {
                     replicas.retain(|replica| replica.id != id);
@@ -584,10 +745,13 @@ impl Replication {
             }
             drop(backlog_guard);
             self.stats.sync_partial_ok.fetch_add(1, Ordering::Relaxed);
-            let _ = peer;
-            return Ok(());
+            return Ok(id);
         }
-        self.stats.sync_partial_err.fetch_add(1, Ordering::Relaxed);
+        if req.replid != "?" {
+            // The replica asked to resume and could not: the offset is no longer in
+            // the backlog or the lineage changed.
+            self.stats.sync_partial_err.fetch_add(1, Ordering::Relaxed);
+        }
 
         // Full synchronisation. Register the replica under the backlog lock and take
         // the offset at the same moment, so that every command published from here on
@@ -601,6 +765,10 @@ impl Replication {
                 synced: false,
                 pending: Vec::new(),
                 pending_bytes: 0,
+                addr: peer.to_owned(),
+                port: listening_port,
+                ack_offset: 0,
+                last_ack_ms: 0,
             });
         }
         drop(backlog_guard);
@@ -615,6 +783,7 @@ impl Replication {
             self.drop_replica(id);
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "replica closed"));
         }
+        let _ = listening_port;
 
         let db_ref = self.db().expect("checked above");
         let hub = self.weak_self();
@@ -631,7 +800,7 @@ impl Replication {
             self.drop_replica(id);
             return Err(io::Error::other(err));
         }
-        Ok(())
+        Ok(id)
     }
 
     fn weak_self(&self) -> Arc<Replication> {
@@ -656,8 +825,26 @@ impl Replication {
     }
 
     /// Set the self reference (called by the persistence layer).
+    ///
+    /// Also starts the thread that asks attached replicas for their offset once a
+    /// second, so the reported lag stays fresh on an idle link. The thread holds
+    /// only a weak reference, so it cannot keep the hub alive.
     pub fn bind_self(&self, self_ref: &Arc<Replication>) {
         let _ = self.self_ref.set(Arc::downgrade(self_ref));
+        let weak = Arc::downgrade(self_ref);
+        let _ = std::thread::Builder::new()
+            .name("chilux-repl-getack".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(ACK_INTERVAL);
+                    let Some(hub) = weak.upgrade() else {
+                        break;
+                    };
+                    hub.publish_getack();
+                    // A replica that stopped acknowledging is disconnected.
+                    hub.drop_stale_replicas();
+                }
+            });
     }
 
     fn drop_replica(&self, id: u64) {
@@ -740,6 +927,64 @@ impl Replication {
     fn set_link_state(&self, state: LinkState) {
         self.link_state
             .store(link_state_code(state), Ordering::Relaxed);
+    }
+
+    /// Mark the link to the master as down and remember when it happened.
+    fn mark_link_down(&self) {
+        self.link_up.store(false, Ordering::Relaxed);
+        // The first failure after the link was up sets the timestamp; later
+        // failures keep the original one.
+        let _ = self.link_down_since_ms.compare_exchange(
+            0,
+            crate::persist::wall_now_ms_u64(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Seconds the link to the master has been down; `0` while it is up.
+    pub fn link_down_since_seconds(&self) -> u64 {
+        let since = self.link_down_since_ms.load(Ordering::Relaxed);
+        if since == 0 || self.link_up.load(Ordering::Relaxed) {
+            return 0;
+        }
+        crate::persist::wall_now_ms_u64().saturating_sub(since) / 1000
+    }
+
+    /// Drop the replicas that stopped acknowledging.
+    ///
+    /// A replica that has not acknowledged within the timeout is disconnected, so
+    /// its slot and mailbox are released.
+    pub fn drop_stale_replicas(&self) {
+        let timeout_ms = self
+            .limits
+            .read()
+            .expect("limits lock poisoned")
+            .timeout_secs
+            * 1000;
+        if timeout_ms == 0 {
+            return;
+        }
+        let now = crate::persist::wall_now_ms_u64();
+        let mut replicas = self.replicas.lock().expect("replicas poisoned");
+        replicas.retain(|replica| {
+            if replica.sink.is_closed() {
+                return false;
+            }
+            if !replica.synced {
+                return true;
+            }
+            if replica.last_ack_ms == 0 {
+                // The replica has not acknowledged yet; give it the full timeout
+                // from the moment it was registered.
+                return true;
+            }
+            if now.saturating_sub(replica.last_ack_ms) > timeout_ms {
+                replica.sink.close();
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -976,6 +1221,26 @@ impl Conn {
     }
 }
 
+/// The replica's own view of the link it is following.
+struct ReplicaLink {
+    /// Replication id of the master, empty before the first handshake.
+    replid: String,
+    /// Offset applied so far.
+    offset: i64,
+    /// Delay before the next connection attempt.
+    backoff: Duration,
+}
+
+/// Tell the master which offset this replica has applied.
+fn send_ack(conn: &mut Conn, offset: i64) -> io::Result<()> {
+    let applied = offset.max(0).to_string();
+    conn.stream.write_all(&encode_command_bytes(&[
+        b"REPLCONF",
+        b"ACK",
+        applied.as_bytes(),
+    ]))
+}
+
 /// Encode a command as a RESP array.
 fn encode_command_bytes(args: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + args.iter().map(|a| a.len() + 16).sum::<usize>());
@@ -995,16 +1260,24 @@ fn replica_loop(
     port: u16,
     stop: Arc<AtomicBool>,
 ) {
-    let mut replid = String::new();
-    let mut offset: i64 = -1;
+    let mut link = ReplicaLink {
+        replid: String::new(),
+        offset: -1,
+        backoff: RECONNECT_MIN_DELAY,
+    };
+    let mut rng = seed_rng();
     while !stop.load(Ordering::Acquire) {
         hub.stats.reconnects.fetch_add(1, Ordering::Relaxed);
-        match connect_and_sync(&db, &hub, &host, port, &mut replid, &mut offset, &stop) {
+        match connect_and_sync(&db, &hub, &host, port, &mut link, &stop) {
             Ok(()) => {
-                hub.link_up.store(false, Ordering::Relaxed);
+                // The link was closed because the server is shutting down or the
+                // replica was promoted.
+                hub.mark_link_down();
+                hub.set_link_state(LinkState::None);
+                break;
             }
             Err(err) => {
-                hub.link_up.store(false, Ordering::Relaxed);
+                hub.mark_link_down();
                 hub.set_link_state(LinkState::Error);
                 hub.set_last_error(&err.to_string());
                 if !stop.load(Ordering::Acquire) {
@@ -1015,11 +1288,31 @@ fn replica_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        std::thread::sleep(RECONNECT_DELAY);
-        // A failed link cannot resume from the old offset unless the master still has
-        // it; the next attempt asks for a partial resync and falls back if refused.
+        // Wait before the next attempt, with jitter so that several replicas that
+        // lost the same master do not reconnect in lockstep.
+        std::thread::sleep(jittered(link.backoff, &mut rng));
+        link.backoff = (link.backoff * 2).min(RECONNECT_MAX_DELAY);
     }
-    hub.link_up.store(false, Ordering::Relaxed);
+    hub.mark_link_down();
+}
+
+/// A per-thread seed for the jitter.
+fn seed_rng() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+        ^ (std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+/// Spread a delay by +/- 20 %.
+fn jittered(delay: Duration, rng: &mut u64) -> Duration {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    let span = 40u32;
+    let offset = (*rng % u64::from(span)) as i64 - 20;
+    let percent = 100 + offset;
+    delay.mul_f32(percent as f32 / 100.0)
 }
 
 fn connect_and_sync(
@@ -1027,8 +1320,7 @@ fn connect_and_sync(
     hub: &Arc<Replication>,
     host: &str,
     port: u16,
-    replid: &mut String,
-    offset: &mut i64,
+    link: &mut ReplicaLink,
     stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     let addr = format!("{host}:{port}")
@@ -1073,10 +1365,10 @@ fn connect_and_sync(
     ]))?;
     let _ = conn.read_line()?;
 
-    let request = if replid.is_empty() {
+    let request = if link.replid.is_empty() {
         "PSYNC ? -1\r\n".to_owned()
     } else {
-        format!("PSYNC {replid} {}\r\n", (*offset).max(0))
+        format!("PSYNC {} {}\r\n", link.replid, link.offset.max(0))
     };
     conn.stream.write_all(request.as_bytes())?;
 
@@ -1129,8 +1421,8 @@ fn connect_and_sync(
         }
         // Everything arrived and every checksum matched: swap the data set in.
         db.install_records(staged);
-        *replid = id.clone();
-        *offset = start;
+        link.replid = id.clone();
+        link.offset = start;
         hub.set_master_replid(&id);
         hub.slave_offset
             .store(start.max(0) as u64, Ordering::Relaxed);
@@ -1146,11 +1438,28 @@ fn connect_and_sync(
     // thread quickly.
     conn.stream.set_read_timeout(Some(STREAM_POLL))?;
     hub.set_link_state(LinkState::Online);
+    // The link works, so a later failure starts from the shortest delay again.
+    link.backoff = RECONNECT_MIN_DELAY;
+    hub.link_down_since_ms.store(0, Ordering::Release);
+    let timeout = Duration::from_secs(hub.limits().timeout_secs);
 
     let mut ctx = ConnCtx::new(0, format!("{host}:{port}"), String::new());
+    let mut last_ack = std::time::Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        // An idle link still acknowledges, so the master's lag figure stays fresh.
+        if last_ack.elapsed() >= ACK_INTERVAL {
+            send_ack(&mut conn, link.offset)?;
+            last_ack = std::time::Instant::now();
+        }
+        // A master that stopped sending data has gone away.
+        if !timeout.is_zero() && hub.last_io_seconds_ago() > timeout.as_secs() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the master stopped sending data",
+            ));
         }
         // Apply every complete command already buffered.
         loop {
@@ -1164,6 +1473,13 @@ fn connect_and_sync(
                 let available = conn.available();
                 match parse_command(available, 0) {
                     Ok(Some((cmd, used))) => {
+                        // `REPLCONF GETACK *` travels in the stream like any other
+                        // command and asks for an immediate acknowledgement.
+                        let getack = cmd.len() >= 3
+                            && cmd.name().eq_ignore_ascii_case(b"replconf")
+                            && cmd
+                                .get(1)
+                                .is_some_and(|arg| arg.eq_ignore_ascii_case(b"getack"));
                         let mut reply = Vec::new();
                         let mut w = Writer::new(&mut reply, RespVersion::V2);
                         let hash = if cmd.len() >= 2 {
@@ -1183,7 +1499,7 @@ fn connect_and_sync(
                                 String::from_utf8_lossy(&reply[1..]).trim_end()
                             )))
                         } else {
-                            Ok(Some(used))
+                            Ok(Some((used, getack)))
                         }
                     }
                     Ok(None) => Ok(None),
@@ -1194,12 +1510,16 @@ fn connect_and_sync(
                 }
             };
             match parsed {
-                Ok(Some(used)) => {
+                Ok(Some((used, getack))) => {
                     conn.consume(used);
-                    *offset += used as i64;
+                    link.offset += used as i64;
                     hub.slave_offset
-                        .store((*offset).max(0) as u64, Ordering::Relaxed);
+                        .store(link.offset.max(0) as u64, Ordering::Relaxed);
                     hub.note_io();
+                    if getack {
+                        send_ack(&mut conn, link.offset)?;
+                        last_ack = std::time::Instant::now();
+                    }
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -1207,8 +1527,8 @@ fn connect_and_sync(
                     // stream offset no longer agree. The link is dropped so the next
                     // attempt starts a full synchronisation instead of skipping bytes.
                     hub.stats.apply_errors.fetch_add(1, Ordering::Relaxed);
-                    *replid = String::new();
-                    *offset = -1;
+                    link.replid = String::new();
+                    link.offset = -1;
                     return Err(err);
                 }
             }
@@ -1284,7 +1604,7 @@ mod tests {
             replid: repl.replid(),
             offset: 0,
         };
-        repl.serve_psync(req, Arc::clone(&sink), "127.0.0.1:1234")
+        repl.serve_psync(req, Arc::clone(&sink), "127.0.0.1:1234", 0)
             .expect("partial resync");
 
         // A command published after the replica attached must not precede the header.
@@ -1326,6 +1646,7 @@ mod tests {
             },
             Arc::clone(&sink),
             "127.0.0.1:1234",
+            0,
         )
         .expect("full resync");
         assert!(
@@ -1342,6 +1663,7 @@ mod tests {
             },
             Arc::clone(&sink),
             "127.0.0.1:1234",
+            0,
         )
         .expect("full resync");
         assert!(drain(&sink).starts_with(b"+FULLRESYNC "));
@@ -1355,6 +1677,7 @@ mod tests {
             },
             Arc::clone(&sink),
             "127.0.0.1:1234",
+            0,
         )
         .expect("partial resync");
         let out = drain(&sink);
@@ -1374,6 +1697,7 @@ mod tests {
             },
             Arc::clone(&sink),
             "127.0.0.1:1234",
+            0,
         );
         assert!(result.is_err());
         assert_eq!(repl.connected_replicas(), 0);

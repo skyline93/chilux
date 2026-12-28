@@ -139,11 +139,19 @@ pub(crate) fn cmd_psync(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mu
     ctx.psync = Some(PsyncRequest { replid, offset });
 }
 
-pub(crate) fn cmd_replconf(cmd: &Command<'_>, w: &mut Writer<'_>) {
+pub(crate) fn cmd_replconf(cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx) {
     if cmd.len() < 3 {
         return arity(w, "replconf");
     }
-    // Replicas send `REPLCONF listening-port` / `capa` before PSYNC, and `ACK` for the
-    // offsets this implementation does not require. Accept all of them.
+    // Replicas send `REPLCONF listening-port` / `capa` before PSYNC and `ACK` on the
+    // replication link afterwards. The announced port is reported in
+    // `INFO replication`; the acknowledgement is handled by the link itself.
+    if eq(cmd.get(1).expect("arity checked"), b"listening-port") {
+        if let Some(port) =
+            parse_int(cmd.get(2).expect("arity checked")).and_then(|port| u16::try_from(port).ok())
+        {
+            ctx.listening_port = port;
+        }
+    }
     w.ok();
 }

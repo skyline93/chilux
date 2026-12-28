@@ -319,7 +319,7 @@ fn run_command(
             } else if eq(name, b"lastsave") {
                 cmd_lastsave(db, cmd, w);
             } else if eq(name, b"replconf") {
-                cmd_replconf(cmd, w);
+                cmd_replconf(cmd, w, ctx);
             } else {
                 unknown_command(cmd, w);
             }

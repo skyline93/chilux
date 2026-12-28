@@ -19,6 +19,8 @@ pub struct ConnCtx {
     pub closing: bool,
     /// Set by `PSYNC`: the event loop takes over the connection after dispatch returns.
     pub psync: Option<PsyncRequest>,
+    /// Port announced by `REPLCONF listening-port` before the handshake.
+    pub listening_port: u16,
     /// Socket descriptor, reported by `CLIENT INFO`.
     pub fd: i32,
     /// Read-buffer length and capacity at the start of the current batch.
@@ -48,6 +50,7 @@ impl ConnCtx {
             local,
             closing: false,
             psync: None,
+            listening_port: 0,
             fd: -1,
             rbuf_len: 0,
             rbuf_cap: 0,

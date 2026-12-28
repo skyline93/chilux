@@ -218,7 +218,8 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
             format!(
                 "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
                  master_link_status:{}\r\nmaster_last_io_seconds_ago:{}\r\n\
-                 master_sync_in_progress:{sync_in_progress}\r\nslave_read_only:{}\r\n\
+                 master_sync_in_progress:{sync_in_progress}\r\n\
+                 master_link_down_since_seconds:{}\r\nslave_read_only:{}\r\n\
                  slave_repl_offset:{}\r\nconnected_slaves:0\r\n\
                  master_replid:{}\r\nmaster_repl_offset:{}\r\n\
                  repl_backlog_active:{backlog_active}\r\nrepl_backlog_size:{backlog_size}\r\n\
@@ -226,6 +227,7 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
                  master_link_state:{}\r\n",
                 if repl.link_up() { "up" } else { "down" },
                 repl.last_io_seconds_ago(),
+                repl.link_down_since_seconds(),
                 u8::from(db.replica_read_only()),
                 repl.slave_offset(),
                 repl.master_replid(),
@@ -235,6 +237,20 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
                 repl.link_state().as_str(),
             )
         } else {
+            let replicas = repl.replica_info();
+            let mut replica_lines = String::new();
+            for (index, replica) in replicas.iter().enumerate() {
+                let lag = repl.offset().saturating_sub(replica.ack_offset);
+                replica_lines.push_str(&format!(
+                    "slave{}:ip={},port={},state={},offset={},lag={}\r\n",
+                    index,
+                    replica.addr,
+                    replica.port,
+                    replica.state.as_str(),
+                    replica.ack_offset,
+                    lag,
+                ));
+            }
             format!(
                 "role:master\r\nconnected_slaves:{}\r\nmaster_failover_state:no-failover\r\n\
                  master_replid:{}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n\
@@ -242,7 +258,7 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
                  repl_backlog_size:{backlog_size}\r\nrepl_backlog_first_byte_offset:{}\r\n\
                  repl_backlog_histlen:{}\r\n{error_line}\
                  sync_full:{}\r\nsync_partial_ok:{}\r\nsync_partial_err:{}\r\n\
-                 replication_apply_errors:{}\r\nreconnect_attempts:{}\r\n",
+                 replication_apply_errors:{}\r\nreconnect_attempts:{}\r\n{replica_lines}",
                 repl.connected_replicas(),
                 repl.replid(),
                 repl.offset(),

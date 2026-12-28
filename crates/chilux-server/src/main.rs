@@ -123,6 +123,7 @@ fn main() -> ExitCode {
             pending_limit: cfg.effective_repl_pending_limit(),
             max_replicas: cfg.max_replicas,
             max_fullsync: cfg.repl_max_fullsync,
+            timeout_secs: cfg.repl_timeout_secs,
         });
     }
 

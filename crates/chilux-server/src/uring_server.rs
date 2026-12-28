@@ -45,7 +45,7 @@ use crate::config::Config;
 use crate::dispatch::{ConnCtx, Db};
 use crate::evloop::{self, uring};
 use crate::pipeline::{PROTOCOL_TOO_BIG, process_buffer};
-use crate::replication::{DRAIN_CHUNK, PsyncRequest, ReplicaSink};
+use crate::replication::{DRAIN_CHUNK, PsyncRequest, REPLICA_INPUT_LIMIT, ReplicaSink};
 use crate::server::NewConn;
 
 /// Submission/completion queue entries. Enough to hold one pending recv for each of 1000 connections.
@@ -174,6 +174,8 @@ struct Client {
     rd_shutdown: bool,
     /// Output-only replication mailbox after `PSYNC`.
     replica: Option<Arc<ReplicaSink>>,
+    /// Replication record this connection is registered as, `0` when it is not a replica.
+    replica_id: u64,
 }
 
 impl Client {
@@ -524,6 +526,7 @@ impl Server {
             closing: false,
             rd_shutdown: false,
             replica: None,
+            replica_id: 0,
         });
         self.open_clients += 1;
         self.maybe_arm_recv(idx);
@@ -627,8 +630,21 @@ impl Server {
                 return;
             };
             if client.replica.is_some() {
-                let len = client.conn.read_buf().len();
-                client.conn.consume(len);
+                // A replication link only receives `REPLCONF ACK`; everything else
+                // is dropped. The input is capped so a replica cannot make the
+                // server buffer without bound.
+                let replication = self.db.replication().cloned();
+                let id = client.replica_id;
+                let consumed = {
+                    let buf = client.conn.read_buf();
+                    if buf.len() > REPLICA_INPUT_LIMIT {
+                        buf.len()
+                    } else {
+                        replication
+                            .map_or(0, |replication| replication.consume_replica_input(id, buf))
+                    }
+                };
+                client.conn.consume(consumed);
                 return;
             }
             client.ctx.last_active = Instant::now();
@@ -681,16 +697,17 @@ impl Server {
             }
             return;
         };
-        let peer = self
+        let (peer, listening_port) = self
             .clients
             .get(idx)
             .and_then(Option::as_ref)
-            .map(|client| client.ctx.peer.clone())
+            .map(|client| (client.ctx.peer.clone(), client.ctx.listening_port))
             .unwrap_or_default();
-        match replication.serve_psync(req, Arc::clone(&sink), &peer) {
-            Ok(()) => {
+        match replication.serve_psync(req, Arc::clone(&sink), &peer, listening_port) {
+            Ok(id) => {
                 if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
                     client.replica = Some(sink);
+                    client.replica_id = id;
                 }
             }
             Err(err) => {
