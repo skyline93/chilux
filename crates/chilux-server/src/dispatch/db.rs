@@ -106,7 +106,13 @@ impl Db {
             logging: AtomicBool::new(false),
             replica_read_only: AtomicBool::new(true),
             startup_config: std::sync::Mutex::new(None),
+            clients: Arc::new(crate::clients::ClientRegistry::new()),
         }
+    }
+
+    /// The registry of open client connections.
+    pub fn clients(&self) -> &Arc<crate::clients::ClientRegistry> {
+        &self.clients
     }
 
     /// Remember the configuration the server was started with.

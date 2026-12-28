@@ -166,6 +166,8 @@ fn dispatch_inner(
 
     let mark = w.len();
     let errors_before = w.errors();
+    ctx.last_cmd.clear();
+    ctx.last_cmd.extend_from_slice(name);
     run_command(db, cmd, w, ctx, hash, name);
 
     // A write that could not be journaled must not be reported as a success: the
@@ -277,7 +279,7 @@ fn run_command(
             } else if eq(name, b"select") {
                 cmd_select(cmd, w);
             } else if eq(name, b"client") {
-                cmd_client(cmd, w, ctx);
+                cmd_client(db, cmd, w, ctx);
             } else if eq(name, b"config") {
                 cmd_config(db, cmd, w, ctx);
             } else if eq(name, b"dbsize") {

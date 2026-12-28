@@ -32,6 +32,8 @@ pub struct ConnCtx {
     /// When the connection was accepted, and when it last did I/O.
     pub created: Instant,
     pub last_active: Instant,
+    /// The command this connection ran last, reported by `CLIENT LIST`.
+    pub last_cmd: Vec<u8>,
     /// Whether `AUTH` succeeded, and the credential generation it used.
     /// Rotating `requirepass` bumps the generation and invalidates sessions
     /// authenticated with the old password.
@@ -60,6 +62,7 @@ impl ConnCtx {
             last_active: Instant::now(),
             authenticated: false,
             auth_generation: 0,
+            last_cmd: Vec::new(),
         }
     }
 }
@@ -523,6 +526,8 @@ pub struct Db {
     pub(super) replica_read_only: AtomicBool,
     /// The configuration the server was started with, used by `CONFIG REWRITE`.
     pub(super) startup_config: std::sync::Mutex<Option<crate::config::Config>>,
+    /// The registry of open client connections.
+    pub(super) clients: Arc<crate::clients::ClientRegistry>,
 }
 
 /// Previous scrape used to derive `instantaneous_*` values.

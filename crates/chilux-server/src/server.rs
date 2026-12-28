@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
+use chilux_proto::RespVersion;
 
 use mio::net::TcpListener;
 
@@ -90,10 +91,6 @@ pub struct Server {
     free: Vec<Token>,
     /// Next never-used token.
     next_token: Token,
-    /// Base for `CLIENT ID`. 0 in single-threaded mode; in shared mode each thread owns the high 32 bits.
-    id_base: u64,
-    /// Next connection number within this thread (kept monotonic even when slots are reused).
-    next_id: u64,
     /// Connections handed over by the acceptor in shared mode. Arrival is signalled by `EVFILT_USER`.
     inbox: Option<Receiver<NewConn>>,
     /// Reused event snapshot, avoiding a `Vec` allocation on every poll wakeup.
@@ -129,6 +126,8 @@ struct Client {
     replica: Option<Arc<ReplicaSink>>,
     /// Replication record this connection is registered as, `0` when it is not a replica.
     replica_id: u64,
+    /// The registry entry of this connection.
+    entry: Option<Arc<crate::clients::ClientEntry>>,
 }
 
 impl Server {
@@ -177,8 +176,6 @@ impl Server {
             clients: Vec::new(),
             free: Vec::new(),
             next_token: 2,
-            id_base: 0,
-            next_id: 1,
             inbox: None,
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
@@ -191,11 +188,12 @@ impl Server {
     /// Shared mode: start a server on a listener already bound by the calling thread,
     /// with the data plane shared across the other threads.
     ///
-    /// `listener` must already be non-blocking; `id_base` keeps the threads' `CLIENT ID`s disjoint.
+    /// `listener` must already be non-blocking; the client identifiers come from
+    /// the server-wide registry, so the threads' identifiers never collide.
     pub fn shared(
         db: Arc<Db>,
         net: NetConfig,
-        id_base: u64,
+        _id_base: u64,
         poll: Box<dyn EventLoop>,
         inbox: Receiver<NewConn>,
     ) -> Self {
@@ -209,8 +207,6 @@ impl Server {
             clients: Vec::new(),
             free: Vec::new(),
             next_token: 2,
-            id_base,
-            next_id: 1,
             inbox: Some(inbox),
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
@@ -267,6 +263,10 @@ impl Server {
                 self.idle_timeout
             });
             self.poll.poll(timeout)?;
+            // The poll may have blocked for a while: refresh the clock before the
+            // commands of this batch read it, so their age and idle figures are
+            // current.
+            self.db.tick();
 
             self.ready.clear();
             let mut quit = false;
@@ -289,9 +289,11 @@ impl Server {
                 // An empty scan still has to disconnect idle clients; the
                 // sweep is rate-limited, so this is cheap.
                 self.sweep_idle_if_due();
+                self.close_killed();
                 spins_left = 0;
                 continue;
             }
+            self.close_killed();
 
             for i in 0..self.ready.len() {
                 let (token, readable, writable) = self.ready[i];
@@ -423,11 +425,14 @@ impl Server {
         self.unix_listener = Some(listener);
     }
 
-    /// Attach a connection to this thread's event loop. `id == 0` means use the thread's own connection number.
+    /// Attach a connection to this thread's event loop.
+    ///
+    /// The client identifier comes from the server-wide registry, so the
+    /// acceptor's local numbering is not used here.
     ///
     /// Returns `false` when the connection was rejected (`maxclients`) or no
     /// token is available; the stream is already shut down in that case.
-    fn attach(&mut self, stream: Stream, id: u64, peer: String, local: String) -> bool {
+    fn attach(&mut self, stream: Stream, _id: u64, peer: String, local: String) -> bool {
         if !self.db.try_connection_opened() {
             let _ = stream.shutdown(Shutdown::Both);
             return false;
@@ -445,15 +450,17 @@ impl Server {
                 token
             }
         };
-        self.poll.set_interest(stream.as_raw_fd(), token, true, false);
+        self.poll
+            .set_interest(stream.as_raw_fd(), token, true, false);
 
-        let id = if id == 0 {
-            let id = self.id_base + self.next_id;
-            self.next_id += 1;
-            id
-        } else {
-            id
-        };
+        let entry = self.db.clients().register(
+            peer.clone(),
+            local.clone(),
+            stream.as_raw_fd(),
+            self.poll.waker(),
+            self.db.now_ms(),
+        );
+        let id = entry.id;
         let mut ctx = ConnCtx::new(id, peer, local);
         ctx.fd = stream.as_raw_fd();
         if self.clients.len() <= token as usize {
@@ -467,6 +474,7 @@ impl Server {
             want_read: true,
             replica: None,
             replica_id: 0,
+            entry: Some(entry),
         });
         self.open_clients += 1;
         true
@@ -572,6 +580,18 @@ impl Server {
         client.conn.consume(off);
         client.ctx.wbuf_len = client.conn.output_len();
         client.ctx.wbuf_cap = client.conn.output_capacity();
+        self.db.clients().update(
+            client.ctx.id,
+            Some(&client.ctx.name),
+            &client.ctx.last_cmd,
+            match client.ctx.version {
+                RespVersion::V2 => 2,
+                RespVersion::V3 => 3,
+            },
+            client.ctx.rbuf_len,
+            client.ctx.wbuf_len,
+            self.db.now_ms(),
+        );
         let psync = client.ctx.psync.take();
         if let Some(req) = psync {
             self.start_replica(token, req);
@@ -697,11 +717,32 @@ impl Server {
             if let Some(sink) = &client.replica {
                 sink.close();
             }
+            self.db.clients().unregister(client.ctx.id);
             self.db.connection_closed();
             let _ = client.conn.flush_to(&mut client.stream);
             let _ = client.stream.shutdown(Shutdown::Both);
             self.free.push(token);
             self.open_clients = self.open_clients.saturating_sub(1);
+        }
+    }
+
+    /// Close the connections that `CLIENT KILL` marked.
+    ///
+    /// The reply that is still in flight is flushed first, so the client sees
+    /// the answer to the command it sent before the connection goes away.
+    fn close_killed(&mut self) {
+        let mut killed = Vec::new();
+        for (token, client) in self.clients.iter().enumerate() {
+            let Some(client) = client else { continue };
+            let Some(entry) = &client.entry else {
+                continue;
+            };
+            if entry.kill.load(Ordering::Acquire) {
+                killed.push(token as Token);
+            }
+        }
+        for token in killed {
+            self.close(token);
         }
     }
 

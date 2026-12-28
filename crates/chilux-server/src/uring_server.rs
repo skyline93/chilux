@@ -176,6 +176,8 @@ struct Client {
     replica: Option<Arc<ReplicaSink>>,
     /// Replication record this connection is registered as, `0` when it is not a replica.
     replica_id: u64,
+    /// The registry entry of this connection.
+    entry: Option<Arc<crate::clients::ClientEntry>>,
 }
 
 impl Client {
@@ -226,8 +228,6 @@ pub struct Server {
     free: Vec<usize>,
     db: Arc<Db>,
     net: NetConfig,
-    id_base: u64,
-    next_id: u64,
     inbox: Option<Receiver<NewConn>>,
     bufs: uring::BufRing,
     waker: uring::Waker,
@@ -278,7 +278,7 @@ impl Server {
         listener: Option<AcceptListener>,
         db: Arc<Db>,
         net: NetConfig,
-        id_base: u64,
+        _id_base: u64,
         inbox: Option<Receiver<NewConn>>,
         waker: uring::Waker,
     ) -> io::Result<Self> {
@@ -293,8 +293,6 @@ impl Server {
             free: Vec::new(),
             db,
             net,
-            id_base,
-            next_id: 1,
             inbox,
             bufs,
             waker,
@@ -354,8 +352,12 @@ impl Server {
             let t0 = Instant::now();
             self.ring.wait_one()?;
             let ns = t0.elapsed().as_nanos() as u64;
+            // The wait may have blocked for a while: refresh the clock before the
+            // completions of this batch read it.
+            self.db.tick();
             let batch = self.wait_batch();
             self.stats.record(ns, batch == 0);
+            self.close_killed();
 
             if self.woke {
                 self.woke = false;
@@ -524,11 +526,12 @@ impl Server {
         self.inbox = Some(inbox);
     }
 
-    /// `id == 0` means use this thread's own connection number (single-threaded mode).
+    /// The client identifier comes from the server-wide registry, so the
+    /// acceptor's local numbering is not used here.
     fn attach(
         &mut self,
         stream: crate::stream::Stream,
-        id: u64,
+        _id: u64,
         peer: String,
         local: String,
     ) -> io::Result<()> {
@@ -543,14 +546,15 @@ impl Server {
                 self.clients.len() - 1
             }
         };
-        let id = if id == 0 {
-            let id = self.id_base + self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
-            id
-        } else {
-            id
-        };
         let fd = stream.as_raw_fd();
+        let entry = self.db.clients().register(
+            peer.clone(),
+            local.clone(),
+            fd,
+            evloop::Waker::Uring(self.waker),
+            self.db.now_ms(),
+        );
+        let id = entry.id;
         let mut ctx = ConnCtx::new(id, peer, local);
         ctx.fd = fd;
         self.clients[idx] = Some(Client {
@@ -566,6 +570,7 @@ impl Server {
             rd_shutdown: false,
             replica: None,
             replica_id: 0,
+            entry: Some(entry),
         });
         self.open_clients += 1;
         self.maybe_arm_recv(idx);
@@ -712,6 +717,20 @@ impl Server {
                 client.ctx.psync.take(),
             )
         };
+        if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
+            self.db.clients().update(
+                client.ctx.id,
+                Some(&client.ctx.name),
+                &client.ctx.last_cmd,
+                match client.ctx.version {
+                    chilux_proto::RespVersion::V2 => 2,
+                    chilux_proto::RespVersion::V3 => 3,
+                },
+                client.ctx.rbuf_len,
+                client.ctx.wbuf_len,
+                self.db.now_ms(),
+            );
+        }
         if !ok {
             if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
                 client.closing = true;
@@ -899,10 +918,34 @@ impl Server {
             if let Some(sink) = &client.replica {
                 sink.close();
             }
+            self.db.clients().unregister(client.ctx.id);
             self.db.connection_closed();
             let _ = client.stream.shutdown(Shutdown::Both);
             self.free.push(idx);
             self.open_clients = self.open_clients.saturating_sub(1);
+        }
+    }
+
+    /// Close the connections that `CLIENT KILL` marked.
+    ///
+    /// The reply that is still in flight is sent first, so the client sees the
+    /// answer to the command it sent before the connection goes away.
+    fn close_killed(&mut self) {
+        for idx in 0..self.clients.len() {
+            let Some(client) = self.clients[idx].as_ref() else {
+                continue;
+            };
+            let Some(entry) = &client.entry else {
+                continue;
+            };
+            if !entry.kill.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(client) = self.clients[idx].as_mut() {
+                client.closing = true;
+            }
+            self.maybe_send(idx);
+            self.maybe_finish_close(idx);
         }
     }
 
@@ -1118,8 +1161,7 @@ impl Acceptor {
             }
             // SAFETY: fd is valid; only close-on-exec is set.
             unsafe { libc::fcntl(result, libc::F_SETFD, libc::FD_CLOEXEC) };
-            let stream =
-                crate::stream::Stream::Unix(mio::net::UnixStream::from_std(stream));
+            let stream = crate::stream::Stream::Unix(mio::net::UnixStream::from_std(stream));
             let local = stream.local();
             let peer = match self.listeners.get(index) {
                 Some(AcceptListener::Unix(_, path)) => path.clone(),

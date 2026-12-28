@@ -4,6 +4,7 @@
 //! lets compatibility tools, deterministic fuzz harnesses and integration tests parse
 //! protocol input and drive the command dispatcher in-process.
 
+pub mod clients;
 pub mod config;
 pub mod config_file;
 pub mod dispatch;

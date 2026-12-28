@@ -22,8 +22,9 @@ passing section names (or `all`, `default`, `everything`) selects sections.
 
 `CLIENT INFO` reports the connection's real descriptor, read-buffer length and capacity
 (`qbuf`, `qbuf-free`, `rbs`), pending output length and capacity (`obl`, `omem`), `tot-mem`,
-and the connection's `age`/`idle` seconds. `COMMAND COUNT` reports the number of implemented
-commands.
+and the connection's `age`/`idle` seconds. `CLIENT LIST` returns one line per open
+connection in the same field format; `CLIENT KILL` closes connections by identifier,
+address, type or age. `COMMAND COUNT` reports the number of implemented commands.
 
 `redis_version` is reported as a compatibility identifier so that tools such as
 `redis_exporter` and client libraries that gate features on version parsing accept chilux.

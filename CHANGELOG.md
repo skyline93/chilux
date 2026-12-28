@@ -33,6 +33,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `reconnect_attempts`, `master_link_state` and `master_last_error`.
 - A persistence job in CI that runs the crash, replication, replication
   authentication and snapshot checks in a short mode.
+- A configuration file (`--config`), read in the Redis layout and rewritten by
+  `CONFIG REWRITE`.
+- A Unix domain socket (`--unixsocket`, `--unixsocketperm`), usable on its own
+  with `--port 0`.
+- `CLIENT LIST` with the full Redis field set and `CLIENT KILL` by identifier,
+  address, type or age, backed by one registry shared by every worker.
+- `cargo xtask release-check`, run by pull-request CI and by the release
+  workflow, which checks that the version and the changelog agree.
 
 ### Fixed
 

@@ -70,11 +70,7 @@ fn main() -> ExitCode {
                 None
             }
         });
-        return if chilux_server::health::run_with_unix(
-            &bind,
-            port,
-            unix.as_deref(),
-        ) {
+        return if chilux_server::health::run_with_unix(&bind, port, unix.as_deref()) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

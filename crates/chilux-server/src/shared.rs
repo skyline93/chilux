@@ -194,12 +194,8 @@ pub fn run(cfg: &Config, backend: Backend, db: Arc<Db>) -> io::Result<()> {
             let uring_listeners = bind_uring_listeners(cfg)?;
             let waker = evloop::uring::Waker::new()?;
             wakers.push(Waker::Uring(waker));
-            let mut acceptor = crate::uring_server::Acceptor::new(
-                uring_listeners,
-                routes,
-                net,
-                waker,
-            )?;
+            let mut acceptor =
+                crate::uring_server::Acceptor::new(uring_listeners, routes, net, waker)?;
             std::thread::Builder::new()
                 .name("chilux-accept".into())
                 .spawn(move || acceptor.run())
@@ -376,12 +372,13 @@ fn bind_mio_listeners(cfg: &Config) -> io::Result<Vec<crate::stream::Listener>> 
         let listener = TcpListener::bind(addr)
             .map_err(|err| io::Error::new(err.kind(), format!("cannot listen on {addr}: {err}")))?;
         listener.set_nonblocking(true)?;
-        listeners.push(crate::stream::Listener::Tcp(mio::net::TcpListener::from_std(
-            listener,
-        )));
+        listeners.push(crate::stream::Listener::Tcp(
+            mio::net::TcpListener::from_std(listener),
+        ));
     }
     if !cfg.unixsocket.is_empty() {
-        let unix = crate::stream::bind_unix(std::path::Path::new(&cfg.unixsocket), cfg.unixsocketperm)?;
+        let unix =
+            crate::stream::bind_unix(std::path::Path::new(&cfg.unixsocket), cfg.unixsocketperm)?;
         listeners.push(crate::stream::Listener::Unix(unix, cfg.unixsocket.clone()));
     }
     if listeners.is_empty() {
@@ -395,9 +392,7 @@ fn bind_mio_listeners(cfg: &Config) -> io::Result<Vec<crate::stream::Listener>> 
 
 /// Bind the listening sockets for the io_uring acceptor.
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-fn bind_uring_listeners(
-    cfg: &Config,
-) -> io::Result<Vec<crate::uring_server::AcceptListener>> {
+fn bind_uring_listeners(cfg: &Config) -> io::Result<Vec<crate::uring_server::AcceptListener>> {
     let mut listeners = Vec::new();
     if cfg.port != 0 {
         let addr = format!("{}:{}", cfg.bind, cfg.port)
@@ -410,9 +405,14 @@ fn bind_uring_listeners(
         listeners.push(crate::uring_server::AcceptListener::Tcp(listener));
     }
     if !cfg.unixsocket.is_empty() {
-        let unix =
-            crate::stream::bind_unix_std(std::path::Path::new(&cfg.unixsocket), cfg.unixsocketperm)?;
-        listeners.push(crate::uring_server::AcceptListener::Unix(unix, cfg.unixsocket.clone()));
+        let unix = crate::stream::bind_unix_std(
+            std::path::Path::new(&cfg.unixsocket),
+            cfg.unixsocketperm,
+        )?;
+        listeners.push(crate::uring_server::AcceptListener::Unix(
+            unix,
+            cfg.unixsocket.clone(),
+        ));
     }
     if listeners.is_empty() {
         return Err(io::Error::new(

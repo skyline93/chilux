@@ -113,10 +113,7 @@ pub fn bind_unix(path: &Path, mode: u32) -> io::Result<mio::net::UnixListener> {
 }
 
 /// Bind a Unix domain socket with the standard library.
-pub fn bind_unix_std(
-    path: &Path,
-    mode: u32,
-) -> io::Result<std::os::unix::net::UnixListener> {
+pub fn bind_unix_std(path: &Path, mode: u32) -> io::Result<std::os::unix::net::UnixListener> {
     if path.exists() {
         match std::os::unix::net::UnixStream::connect(path) {
             Ok(_) => {

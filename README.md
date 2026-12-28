@@ -29,8 +29,8 @@ scripting, cluster mode and non-string data types are not implemented yet.
 - **Pluggable event loop backends**: selected with `--backend mio|io_uring`; `mio` uses
   `epoll` on Linux and `kqueue` on macOS.
 - **Allocator selection**: mimalloc (default) or jemalloc at build time.
-- **Observability**: Redis-style `INFO` sections, `SLOWLOG`, and a Prometheus `/metrics`
-  endpoint.
+- **Observability**: Redis-style `INFO` sections, `SLOWLOG`, `CLIENT LIST`/`CLIENT KILL`,
+  and a Prometheus `/metrics` endpoint.
 - **Persistence**: shard-by-shard snapshots (`SAVE`, `BGSAVE`) and an append-only journal
   with `appendfsync always|everysec|no` and crash recovery.
 - **Replication**: full and partial synchronisation, `REPLICAOF`, read-only replicas,
