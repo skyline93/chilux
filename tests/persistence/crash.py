@@ -39,6 +39,29 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+def wait_port_free(port: int, timeout: float = 5.0) -> None:
+    """Wait until a listener can bind `port` again.
+
+    After a SIGKILL, an io_uring server's listening socket is released
+    asynchronously: it stays in LISTEN for a few milliseconds with no process
+    left to serve it. A restarted server that has not bound yet lets the
+    readiness probe reach that dying listener, which accepts the connection
+    and then resets it once the kernel tears the ring down.
+    """
+    deadline = time.time() + timeout
+    while True:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                return
+            except OSError:
+                pass
+        if time.time() >= deadline:
+            raise RuntimeError(f"port {port} was still in use after {timeout}s")
+        time.sleep(0.005)
+
+
 class Resp:
     def __init__(self, port: int, timeout: float = 3.0):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
@@ -108,6 +131,7 @@ class Resp:
 
 
 def start_server(binary: str, port: int, directory: str, policy: str, threads: int):
+    wait_port_free(port)
     process = subprocess.Popen(
         [
             binary,

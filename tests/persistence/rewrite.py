@@ -25,10 +25,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from crash import Resp, free_port, kill, ROOT
+from crash import Resp, free_port, kill, ROOT, wait_port_free
 
 
 def start(binary: str, port: int, directory: str, extra: list[str]) -> subprocess.Popen:
+    wait_port_free(port)
     process = subprocess.Popen(
         [
             binary,
