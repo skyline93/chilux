@@ -87,6 +87,7 @@ impl Db {
             run_id,
             persistence: OnceLock::new(),
             logging: AtomicBool::new(false),
+            replica_read_only: AtomicBool::new(true),
         }
     }
 
@@ -142,6 +143,49 @@ impl Db {
     /// Whether mutations are being journaled.
     pub fn logging_enabled(&self) -> bool {
         self.logging.load(Ordering::Acquire)
+    }
+
+    /// Reject writes while this server follows a master.
+    pub fn set_replica_read_only(&self, enabled: bool) {
+        self.replica_read_only.store(enabled, Ordering::Release);
+    }
+
+    /// Whether the read-only replica gate is enabled.
+    ///
+    /// The gate only applies to a server that actually follows a master; a
+    /// promoted replica accepts writes again.
+    pub fn replica_read_only(&self) -> bool {
+        self.replica_read_only.load(Ordering::Acquire)
+            && self
+                .replication()
+                .is_some_and(|replication| replication.is_replica())
+    }
+
+    /// Message of the last append-only file failure, when the journal is unhealthy.
+    ///
+    /// A write that could not be journaled must be reported as an error, and
+    /// later writes stay rejected until the journal recovers.
+    pub fn journal_error(&self) -> Option<String> {
+        let persistence = self.persistence.get()?;
+        let slot = persistence
+            .status
+            .aof_last_error
+            .lock()
+            .expect("aof error lock poisoned");
+        if slot.is_empty() {
+            None
+        } else {
+            Some(slot.clone())
+        }
+    }
+
+    /// Whether the journal is currently unhealthy.
+    ///
+    /// A cheap check that does not copy the error message.
+    pub fn journal_failed(&self) -> bool {
+        self.persistence
+            .get()
+            .is_some_and(|persistence| !persistence.status.aof_ok.load(Ordering::Acquire))
     }
 
     /// Record a journal sequence number restored by replay.
@@ -465,7 +509,7 @@ impl Db {
         policy: EvictionPolicy,
         now_secs: u64,
         bytes: usize,
-    ) -> Vec<Receiver<()>> {
+    ) -> Vec<Receiver<Ack>> {
         if policy == EvictionPolicy::NoEviction
             || !self.budget.is_limited()
             || self.budget.deficit(bytes) == 0

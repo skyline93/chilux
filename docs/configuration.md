@@ -42,10 +42,13 @@ one initial slot array and timing wheel (tens of KiB).
 | Flag | Default | Description |
 |---|---|---|
 | `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` from new connections. Visible in the process list; prefer `--requirepass-file` or `CHILUX_REQUIREPASS`. Without a password, `AUTH` returns the Redis "no password is set" error. `CONFIG SET requirepass` changes it at runtime and invalidates sessions authenticated with the old password; an empty value disables authentication. `CONFIG GET requirepass` reports `******` while a password is set (the value is never echoed). |
-| `--requirepass-file PATH` | none | Read the password from a file (one trailing newline is ignored). Takes precedence over `CHILUX_REQUIREPASS` and `--requirepass`. |
+| `--requirepass-file PATH` | none | Read the password from a file (trailing newlines are ignored). Takes precedence over `CHILUX_REQUIREPASS` and `--requirepass`. |
+| `--masterauth PASSWORD` | none | Password used to authenticate against the master before the replication handshake. Visible in the process list; prefer `--masterauth-file` or `CHILUX_MASTERAUTH`. `CONFIG GET masterauth` reports `******` while a password is set (the value is never echoed). |
+| `--masterauth-file PATH` | none | Read the master password from a file (trailing newlines are ignored). Takes precedence over `CHILUX_MASTERAUTH` and `--masterauth`. |
 
 The password source precedence is `--requirepass-file`, then the
-`CHILUX_REQUIREPASS` environment variable, then `--requirepass`.
+`CHILUX_REQUIREPASS` environment variable, then `--requirepass`. The master password
+follows the same order with `--masterauth-file`, `CHILUX_MASTERAUTH` and `--masterauth`.
 
 ### Persistence and replication
 
@@ -57,6 +60,12 @@ The password source precedence is `--requirepass-file`, then the
 | `--appendfilename NAME` | `appendonly.aof` | Journal file name inside `--dir`. |
 | `--appendfsync always\|everysec\|no` | `everysec` | `always` waits for an fsync before replying, `everysec` fsyncs once per second, `no` leaves flushing to the operating system. |
 | `--replicaof HOST PORT` | none | Follow a master at startup. `--replicaof no one` starts as a master. `--replicaof=HOST:PORT` is also accepted. |
+| `--replica-read-only yes\|no` | `yes` | Reject writes while this server follows a master: a mutating command answers `READONLY You can't write against a read only replica.`. The gate is lifted by the promotion. `CONFIG SET replica-read-only` changes it at runtime. |
+| `--repl-backlog-size SIZE` | `16mb` | Bytes retained in the replication backlog. A replica that asks to resume from an offset that has already been dropped is given a full synchronisation instead. |
+| `--repl-timeout SECONDS` | `60` | Seconds without traffic from the master after which the replication link is considered dead and re-established. |
+| `--max-replicas N` | `64` | Maximum number of replicas that may attach. A further `PSYNC` is refused with `-ERR too many replicas`. |
+| `--repl-max-fullsync N` | `4` | Maximum number of full synchronisations running at the same time. A further one is refused rather than started. |
+| `--repl-pending-limit SIZE` | the backlog size | Bytes buffered for a replica that has not finished its initial synchronisation. A replica that exceeds the limit is disconnected so it starts a fresh synchronisation. |
 
 ### Observability
 
@@ -87,7 +96,7 @@ The password source precedence is `--requirepass-file`, then the
 | `volatile-random` | Keys with a TTL | Random sample |
 | `volatile-ttl` | Keys with a TTL | Earliest expiry |
 
-`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than` and `slowlog-max-len` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
+`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len` and `replica-read-only` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
 
 ## Runtime environment variables
 
@@ -102,6 +111,7 @@ production.
 | `CHILUX_KQ_STATS=1` | Prints kqueue wake-up counters at shutdown on macOS. |
 | `CHILUX_NO_AFFINITY=1` | Do not pin worker threads on Linux. By default each worker is pinned to one CPU from the set allowed by the kernel (cgroup/`taskset` aware). |
 | `CHILUX_REQUIREPASS=PASSWORD` | Authentication password when `--requirepass`/`--requirepass-file` are not given. |
+| `CHILUX_MASTERAUTH=PASSWORD` | Password used to authenticate against the master when `--masterauth`/`--masterauth-file` are not given. |
 | `CHILUX_HEALTHCHECK_PORT=PORT` / `CHILUX_HEALTHCHECK_BIND=ADDR` | Target of the `--healthcheck` probe. |
 
 `CHILUX_DIFF_TRACE=1` enables command tracing for the `chilux-diff` compatibility tool.

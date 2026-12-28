@@ -99,10 +99,15 @@ def bgsave_in_progress(client: Resp) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--keys", type=int, default=1_000_000)
+    parser.add_argument("--keys", type=int, default=None)
     parser.add_argument("--value-size", type=int, default=1024)
     parser.add_argument("--baseline", type=float, default=5.0)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="short run for CI: a smaller data set",
+    )
     parser.add_argument(
         "--bin",
         default=os.environ.get(
@@ -113,6 +118,8 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    # An explicit flag always wins; `--quick` only lowers the default.
+    keys = args.keys if args.keys is not None else (50_000 if args.quick else 1_000_000)
     if not Path(args.bin).exists():
         print(f"binary not found: {args.bin}", file=sys.stderr)
         return 2
@@ -127,13 +134,13 @@ def main() -> int:
         probe_client = Resp(port, timeout=30)
         control = Resp(port, timeout=30)
 
-        total = args.keys * args.value_size
+        total = keys * args.value_size
         print(
-            f"dataset: {args.keys} keys x {args.value_size} B = {total / 1e9:.2f} GB; "
+            f"dataset: {keys} keys x {args.value_size} B = {total / 1e9:.2f} GB; "
             f"threads={args.threads}; {args.bin}"
         )
         started = time.time()
-        preload(data, args.keys, args.value_size)
+        preload(data, keys, args.value_size)
         print(f"preload: {time.time() - started:.1f}s, dbsize={data.command('DBSIZE')}")
 
         counter = 0

@@ -87,7 +87,7 @@ impl Db {
         now: u64,
         now_secs: u64,
         policy: EvictionPolicy,
-    ) -> (RenameOutcome, Vec<Receiver<()>>) {
+    ) -> (RenameOutcome, Vec<Receiver<Ack>>) {
         let (value, expire) = match seg.table.get(src_hash, src) {
             None => return (RenameOutcome::NoSource, Vec::new()),
             Some(e) if e.is_expired(now) => {
@@ -159,7 +159,7 @@ impl Db {
         now: u64,
         now_secs: u64,
         policy: EvictionPolicy,
-    ) -> (RenameOutcome, Vec<Receiver<()>>) {
+    ) -> (RenameOutcome, Vec<Receiver<Ack>>) {
         // Source must exist and be live.
         let (value, expire) = match src_seg.table.get(src_hash, src) {
             None => return (RenameOutcome::NoSource, Vec::new()),

@@ -76,8 +76,13 @@ def main() -> int:
     parser.add_argument(
         "--lag",
         type=int,
-        default=5000,
+        default=None,
         help="number of writes used to bound replication lag; 0 disables the check",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="short run for CI: fewer lag probes",
     )
     parser.add_argument(
         "--bin",
@@ -89,6 +94,8 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    # An explicit flag always wins; `--quick` only lowers the default.
+    lag = args.lag if args.lag is not None else (200 if args.quick else 5000)
     if not Path(args.bin).exists():
         print(f"binary not found: {args.bin}", file=sys.stderr)
         return 2
@@ -155,11 +162,11 @@ def main() -> int:
         check("FLUSHALL removed old keys", rc.command("GET", "renamed") is None)
         check("replica sees only the post-flush key", rc.command("DBSIZE") == 1)
 
-        if args.lag:
-            print(f"replication: lag bound ({args.lag} writes)")
+        if lag:
+            print(f"replication: lag bound ({lag} writes)")
             latencies = []
             cpu0, wall0 = time.process_time(), time.perf_counter()
-            for i in range(args.lag):
+            for i in range(lag):
                 payload = str(time.perf_counter_ns())
                 mc.command("SET", f"lag:{i}", payload)
                 seen_at = time.perf_counter_ns()

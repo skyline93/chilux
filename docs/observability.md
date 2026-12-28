@@ -13,9 +13,9 @@ passing section names (or `all`, `default`, `everything`) selects sections.
 | `Server` | `redis_version:7.2.0` (compatibility identifier), `chilux_version`, `redis_mode`, `os`, `arch_bits`, `multiplexing_api` (event-loop backend), `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`, `io_threads_active` |
 | `Clients` | `connected_clients`, `maxclients`, `blocked_clients` |
 | `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_overhead` (slot and timing-wheel storage), `used_memory_dataset` (live entries), `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator`. `used_memory_rss` is the current RSS on both Linux and macOS. |
-| `Persistence` | `aof_enabled`, `aof_fsync_policy`, `aof_current_size`, `aof_total_fsyncs`, `aof_last_write_status`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_saves`, `rdb_bgsave_in_progress` |
+| `Persistence` | `aof_enabled`, `aof_fsync_policy`, `aof_current_size`, `aof_total_fsyncs`, `aof_last_write_status`, `aof_write_errors`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_saves`, `rdb_bgsave_in_progress` |
 | `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `instantaneous_input_kbps`, `instantaneous_output_kbps`, `total_net_input_bytes`, `total_net_output_bytes`, `rejected_connections`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_error_replies`, `total_reads_processed`, `total_writes_processed` |
-| `Replication` | `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, `repl_backlog_*` on a master; `master_host`, `master_port`, `master_link_status`, `slave_repl_offset` on a replica |
+| `Replication` | On a master: `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, `repl_backlog_active`, `repl_backlog_size`, `repl_backlog_first_byte_offset`, `repl_backlog_histlen`, `sync_full`, `sync_partial_ok`, `sync_partial_err`, `replication_apply_errors`, `reconnect_attempts`, `master_last_error`. On a replica: `role`, `master_host`, `master_port`, `master_link_status`, `master_link_state`, `master_last_io_seconds_ago`, `master_sync_in_progress`, `slave_read_only`, `slave_repl_offset`, `master_replid` (the master's id), `master_repl_offset`, `repl_backlog_*`, `master_last_error` |
 | `CPU` | `used_cpu_sys`, `used_cpu_user` in seconds |
 | `Cluster` | `cluster_enabled:0` |
 | `Keyspace` | `db0:keys=<n>,expires=<n>,avg_ttl=0` (omitted when the database is empty) |
@@ -72,10 +72,13 @@ chilux --port 6379 --metrics-port 9100
 curl -s http://127.0.0.1:9100/metrics
 ```
 
-Only `GET /metrics` returns metrics (`200 OK`, `text/plain; version=0.0.4`); other paths
-return `404`. `HEAD` is supported, HTTP/1.1 connections default to keep-alive, and each
-scraper is served on its own worker thread (up to 16 concurrently; beyond that the endpoint
-answers `503`). A slow scraper therefore cannot delay the others.
+A path that starts with `/metrics` returns the metrics body (`200 OK`,
+`text/plain; version=0.0.4; charset=utf-8`); `GET /` returns `200 OK` with a short hint
+instead, and any other path returns `404`. A request with a method other than `GET` or
+`HEAD` returns `405`, and a malformed request line returns `400`. `HEAD` is supported,
+HTTP/1.1 connections default to keep-alive, and each scraper is served on its own worker
+thread (up to 16 concurrently; beyond that the endpoint answers `503`). A slow scraper
+therefore cannot delay the others.
 
 ### Exposed metrics
 

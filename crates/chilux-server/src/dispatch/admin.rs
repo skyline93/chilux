@@ -388,6 +388,14 @@ const CONFIG_NAMES: &[&str] = &[
     "unixsocket",
     "slowlog-log-slower-than",
     "slowlog-max-len",
+    "masterauth",
+    "masterauth-file",
+    "replica-read-only",
+    "repl-backlog-size",
+    "repl-timeout",
+    "max-replicas",
+    "repl-max-fullsync",
+    "repl-pending-limit",
 ];
 
 pub(super) fn cmd_slowlog(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
@@ -496,6 +504,7 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
             Maxclients(usize),
             Timeout(u64),
             Requirepass(Vec<u8>),
+            ReplicaReadOnly(bool),
         }
 
         // Validate every pair first: a rejected command must not leave half of
@@ -549,6 +558,13 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                 actions.push(Action::Timeout(value as u64));
             } else if eq(name, b"requirepass") {
                 actions.push(Action::Requirepass(value.to_vec()));
+            } else if eq(name, b"replica-read-only") {
+                let enabled = match std::str::from_utf8(value) {
+                    Ok("yes") | Ok("true") | Ok("1") | Ok("on") => true,
+                    Ok("no") | Ok("false") | Ok("0") | Ok("off") => false,
+                    _ => return invalid_config(w, "replica-read-only", value),
+                };
+                actions.push(Action::ReplicaReadOnly(enabled));
             } else if eq(name, b"appendonly")
                 || eq(name, b"appendfsync")
                 || eq(name, b"appendfilename")
@@ -596,6 +612,7 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                     ctx.authenticated = true;
                     ctx.auth_generation = db.auth_snapshot().unwrap_or(0);
                 }
+                Action::ReplicaReadOnly(enabled) => db.set_replica_read_only(enabled),
             }
         }
         return w.ok();
@@ -677,6 +694,44 @@ pub(super) fn config_value(db: &Db, name: &str) -> Option<String> {
         "unixsocket" => String::new(),
         "slowlog-log-slower-than" => db.slowlog_threshold_us().to_string(),
         "slowlog-max-len" => db.slowlog_max_len().to_string(),
+        // The master password is a credential: report only whether one is set.
+        "masterauth" => {
+            if db
+                .replication()
+                .is_some_and(|replication| replication.has_masterauth())
+            {
+                "******".to_owned()
+            } else {
+                String::new()
+            }
+        }
+        "masterauth-file" => String::new(),
+        "replica-read-only" => {
+            if db.replica_read_only() {
+                "yes".to_owned()
+            } else {
+                "no".to_owned()
+            }
+        }
+        "repl-backlog-size" => db.replication().map_or_else(
+            || "0".to_owned(),
+            |replication| replication.backlog_size().to_string(),
+        ),
+        "repl-timeout" => db
+            .replication()
+            .map_or_else(|| "60".to_owned(), |_| "60".to_owned()),
+        "max-replicas" => db.replication().map_or_else(
+            || "64".to_owned(),
+            |replication| replication.limits().max_replicas.to_string(),
+        ),
+        "repl-max-fullsync" => db.replication().map_or_else(
+            || "4".to_owned(),
+            |replication| replication.limits().max_fullsync.to_string(),
+        ),
+        "repl-pending-limit" => db.replication().map_or_else(
+            || "0".to_owned(),
+            |replication| replication.limits().pending_limit.to_string(),
+        ),
         _ => return None,
     };
     Some(value)

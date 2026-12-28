@@ -17,10 +17,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use chilux_proto::{Command, RespVersion, Writer};
 use chilux_store::{Entry, EvictionPolicy, MemoryBudget, OutOfMemory, ReadGuard, SegLock, Table};
 use chilux_time::Wheel;
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 
 use crate::persist::{
-    LogEntry, LogHandle, LogMsg, Persistence, Record, expire_to_unix, expire_to_unix_at, wait_ack,
+    Ack, LogEntry, LogHandle, LogMsg, Persistence, Record, expire_to_unix, expire_to_unix_at,
+    wait_ack,
 };
 use crate::replication::{PsyncRequest, Replication};
 use crate::slowlog::Slowlog;
@@ -63,20 +64,129 @@ const ACTIVE_EXPIRE_INTERVAL_MS: u64 = 100;
 /// Slots copied per lock acquisition while a snapshot iterates a shard.
 const SNAPSHOT_BATCH_SLOTS: usize = 64;
 
+/// Commands that change the data set.
+///
+/// The classification is explicit rather than inferred from the name, because the
+/// read-only replica gate and the journal-failure reply both depend on knowing
+/// whether a command mutates state.
+const WRITE_COMMANDS: &[&[u8]] = &[
+    b"append",
+    b"del",
+    b"decr",
+    b"decrby",
+    b"expire",
+    b"expireat",
+    b"flushall",
+    b"flushdb",
+    b"getdel",
+    b"getex",
+    b"getset",
+    b"incr",
+    b"incrby",
+    b"mset",
+    b"persist",
+    b"pexpire",
+    b"pexpireat",
+    b"psetex",
+    b"rename",
+    b"renamenx",
+    b"set",
+    b"setex",
+    b"setnx",
+    b"unlink",
+];
+
+/// Whether a command mutates the data set.
+///
+/// The comparison ignores the case, because the command name arrives as the
+/// client sent it.
+pub fn is_write_command(name: &[u8]) -> bool {
+    WRITE_COMMANDS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+/// Reply used when the append-only file could not be written.
+fn misconf_reply(message: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + message.len());
+    out.extend_from_slice(b"MISCONF Errors writing to the append only file: ");
+    out.extend_from_slice(message.as_bytes());
+    out
+}
+
 pub fn dispatch(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx, hash: u64) {
+    dispatch_inner(db, cmd, w, ctx, hash, false);
+}
+
+/// Apply a command that did not come from a client.
+///
+/// The replication stream is applied through this path: it bypasses the
+/// authentication gate and the read-only replica gate, but keeps the ordinary
+/// command semantics, journaling and statistics.
+pub fn dispatch_internal(
+    db: &Db,
+    cmd: &Command<'_>,
+    w: &mut Writer<'_>,
+    ctx: &mut ConnCtx,
+    hash: u64,
+) {
+    dispatch_inner(db, cmd, w, ctx, hash, true);
+}
+
+fn dispatch_inner(
+    db: &Db,
+    cmd: &Command<'_>,
+    w: &mut Writer<'_>,
+    ctx: &mut ConnCtx,
+    hash: u64,
+    internal: bool,
+) {
     let name = cmd.name();
     if name.is_empty() {
         return; // empty inline line
     }
 
-    if let Some(generation) = db.auth_snapshot() {
-        if !(ctx.authenticated && ctx.auth_generation == generation)
-            && !(eq(name, b"auth") || eq(name, b"hello") || eq(name, b"quit") || eq(name, b"reset"))
-        {
-            return w.error(b"NOAUTH Authentication required.");
+    if !internal {
+        if let Some(generation) = db.auth_snapshot() {
+            if !(ctx.authenticated && ctx.auth_generation == generation)
+                && !(eq(name, b"auth")
+                    || eq(name, b"hello")
+                    || eq(name, b"quit")
+                    || eq(name, b"reset"))
+            {
+                return w.error(b"NOAUTH Authentication required.");
+            }
+        }
+        // A replica serves reads but rejects writes, so a client cannot make the
+        // replica's data set diverge from the master's.
+        if db.replica_read_only() && is_write_command(name) {
+            return w.error(b"READONLY You can't write against a read only replica.");
         }
     }
 
+    let mark = w.len();
+    let errors_before = w.errors();
+    run_command(db, cmd, w, ctx, hash, name);
+
+    // A write that could not be journaled must not be reported as a success: the
+    // client would believe the record is durable when it is not.
+    if !internal && db.journal_failed() && is_write_command(name) && w.errors() == errors_before {
+        if let Some(message) = db.journal_error() {
+            w.truncate(mark);
+            let reply = misconf_reply(&message);
+            w.error(&reply);
+        }
+    }
+}
+
+fn run_command(
+    db: &Db,
+    cmd: &Command<'_>,
+    w: &mut Writer<'_>,
+    ctx: &mut ConnCtx,
+    hash: u64,
+    name: &[u8],
+) {
     match name.len() {
         3 => {
             if eq(name, b"get") {

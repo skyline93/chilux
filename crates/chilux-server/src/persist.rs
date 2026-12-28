@@ -34,7 +34,7 @@ const AOF_MAGIC: &[u8; 8] = b"CHLXAOF1";
 const FORMAT_VERSION: u32 = 1;
 /// Largest accepted journal batch or snapshot section. A corrupt length must not make the
 /// loader allocate unbounded memory.
-const MAX_SECTION_LEN: usize = 512 * 1024 * 1024;
+pub const MAX_SECTION_LEN: usize = 512 * 1024 * 1024;
 /// Maximum key length accepted from disk (matches the protocol layer).
 const MAX_KEY_LEN: usize = 64 * 1024;
 
@@ -211,6 +211,12 @@ impl Record {
     }
 }
 
+/// Acknowledgement of a durable journal write.
+///
+/// `Err` carries the operating-system error that made the write or the fsync fail,
+/// so the client can be told that the record did not reach the disk.
+pub type Ack = Result<(), String>;
+
 /// A sequenced record handed to the journal thread.
 #[derive(Debug)]
 pub struct LogEntry {
@@ -221,7 +227,7 @@ pub struct LogEntry {
     /// The effect.
     pub record: Record,
     /// `appendfsync always`: acknowledged after the batch is fsynced.
-    pub ack: Option<Sender<()>>,
+    pub ack: Option<Sender<Ack>>,
 }
 
 /// Messages from write paths to the ordering pump.
@@ -232,7 +238,7 @@ pub enum LogMsg {
     /// applied after them.
     Flush {
         /// Present under `appendfsync always`.
-        ack: Option<Sender<()>>,
+        ack: Option<Sender<Ack>>,
     },
     /// Reset per-segment expectations (used when logging is first enabled).
     Reset {
@@ -259,6 +265,10 @@ pub struct PersistStatus {
     pub aof_policy: AtomicU8,
     /// Last journal write succeeded.
     pub aof_ok: AtomicBool,
+    /// Message of the last journal write or fsync failure; empty when healthy.
+    pub aof_last_error: std::sync::Mutex<String>,
+    /// Number of journal write or fsync failures.
+    pub aof_write_errors: AtomicU64,
     /// Bytes appended to the journal.
     pub aof_bytes: AtomicU64,
     /// Number of fsync calls.
@@ -481,7 +491,7 @@ fn forward(entry: LogEntry, aof: &Option<Sender<LogEntry>>, repl: &Arc<Replicati
         None => {
             let mut entry = entry;
             if let Some(ack) = entry.ack.take() {
-                let _ = ack.send(());
+                let _ = ack.send(Ok(()));
             }
             repl.publish(&entry);
         }
@@ -512,7 +522,7 @@ fn aof_writer(
                 "chilux: cannot open the append-only file {}: {err}",
                 path.display()
             );
-            status.aof_ok.store(false, Ordering::Relaxed);
+            record_aof_failure(&status, &err.to_string());
             return;
         }
     };
@@ -532,7 +542,7 @@ fn aof_writer(
                         }
                         Err(err) => {
                             eprintln!("chilux: append-only fsync failed: {err}");
-                            status.aof_ok.store(false, Ordering::Relaxed);
+                            record_aof_failure(&status, &err.to_string());
                         }
                     }
                 }
@@ -553,37 +563,83 @@ fn aof_writer(
             for entry in &pending {
                 write_batch(&mut bytes, entry);
             }
-            if let Err(err) = file.write_all(&bytes) {
-                eprintln!("chilux: append-only write failed: {err}");
-                status.aof_ok.store(false, Ordering::Relaxed);
-            } else {
-                status.aof_ok.store(true, Ordering::Relaxed);
-                status
-                    .aof_bytes
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                let sync_needed = policy == FsyncPolicy::Always
-                    || (policy == FsyncPolicy::EverySec && last_sync.elapsed().as_millis() >= 900);
-                if sync_needed {
-                    match file.sync_data() {
-                        Ok(()) => {
-                            status.aof_fsyncs.fetch_add(1, Ordering::Relaxed);
-                            last_sync = std::time::Instant::now();
+            let outcome = match file.write_all(&bytes) {
+                Ok(()) => {
+                    status
+                        .aof_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    let sync_needed = policy == FsyncPolicy::Always
+                        || (policy == FsyncPolicy::EverySec
+                            && last_sync.elapsed().as_millis() >= 900);
+                    if sync_needed {
+                        match file.sync_data() {
+                            Ok(()) => {
+                                status.aof_fsyncs.fetch_add(1, Ordering::Relaxed);
+                                last_sync = std::time::Instant::now();
+                                Ok(())
+                            }
+                            Err(err) => {
+                                eprintln!("chilux: append-only fsync failed: {err}");
+                                Err(err.to_string())
+                            }
                         }
-                        Err(err) => {
-                            eprintln!("chilux: append-only fsync failed: {err}");
-                            status.aof_ok.store(false, Ordering::Relaxed);
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(err) => {
+                    eprintln!("chilux: append-only write failed: {err}");
+                    Err(err.to_string())
+                }
+            };
+
+            match outcome {
+                Ok(()) => {
+                    status.aof_ok.store(true, Ordering::Relaxed);
+                    clear_aof_error(&status);
+                    for entry in pending.drain(..) {
+                        if let Some(ack) = entry.ack {
+                            let _ = ack.send(Ok(()));
                         }
                     }
                 }
-                for entry in pending.drain(..) {
-                    if let Some(ack) = entry.ack {
-                        let _ = ack.send(());
+                Err(message) => {
+                    record_aof_failure(&status, &message);
+                    // The client that triggered this write must learn that the record
+                    // did not reach the disk; a silent `OK` would claim a durability
+                    // the journal does not have.
+                    for entry in pending.drain(..) {
+                        if let Some(ack) = entry.ack {
+                            let _ = ack.send(Err(message.clone()));
+                        }
                     }
                 }
             }
         }
     }
     let _ = file.sync_data();
+}
+
+/// Record a journal failure so `INFO persistence` and the write path can report it.
+fn record_aof_failure(status: &Arc<PersistStatus>, message: &str) {
+    status.aof_ok.store(false, Ordering::Relaxed);
+    status.aof_write_errors.fetch_add(1, Ordering::Relaxed);
+    let mut slot = status
+        .aof_last_error
+        .lock()
+        .expect("aof error lock poisoned");
+    if slot.is_empty() {
+        *slot = message.to_owned();
+    }
+}
+
+/// Clear the journal failure after a successful write and fsync.
+fn clear_aof_error(status: &Arc<PersistStatus>) {
+    let mut slot = status
+        .aof_last_error
+        .lock()
+        .expect("aof error lock poisoned");
+    slot.clear();
 }
 
 fn write_batch(out: &mut Vec<u8>, entry: &LogEntry) {
@@ -1157,9 +1213,15 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Wait for an `appendfsync always` acknowledgement.
-pub fn wait_ack(rx: Option<Receiver<()>>) {
-    if let Some(rx) = rx {
-        let _ = rx.recv_timeout(std::time::Duration::from_millis(ACK_TIMEOUT_MS));
+///
+/// Returns the failure message when the journal could not write or fsync the batch, or
+/// when the journal thread did not answer in time. `None` means the batch is durable.
+pub fn wait_ack(rx: Option<Receiver<Ack>>) -> Option<String> {
+    let rx = rx?;
+    match rx.recv_timeout(std::time::Duration::from_millis(ACK_TIMEOUT_MS)) {
+        Ok(Ok(())) => None,
+        Ok(Err(message)) => Some(message),
+        Err(_) => Some("timed out waiting for the append-only file".to_owned()),
     }
 }
 

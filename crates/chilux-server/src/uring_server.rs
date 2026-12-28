@@ -681,7 +681,13 @@ impl Server {
             }
             return;
         };
-        match replication.serve_psync(req, Arc::clone(&sink)) {
+        let peer = self
+            .clients
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|client| client.ctx.peer.clone())
+            .unwrap_or_default();
+        match replication.serve_psync(req, Arc::clone(&sink), &peer) {
             Ok(()) => {
                 if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
                     client.replica = Some(sink);

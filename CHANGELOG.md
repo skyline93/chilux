@@ -18,9 +18,43 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Persistence and replication fields in `INFO`, plus configuration flags for the data
   directory, snapshot, journal and master address.
 - Crash-consistency and replication checks under `tests/persistence/`.
+- Replication authentication: `--masterauth`, `--masterauth-file` and
+  `CHILUX_MASTERAUTH`. The replica authenticates before the handshake, and the
+  master's stream is applied through an internal path that keeps the command
+  semantics but bypasses the client authentication gate.
+- Read-only replicas: `--replica-read-only` (default yes) answers a mutating
+  command with the Redis `READONLY` reply while the server follows a master.
+  `CONFIG SET replica-read-only` changes it at runtime.
+- Replication limits: `--repl-backlog-size` (16 MiB), `--repl-timeout`,
+  `--max-replicas`, `--repl-max-fullsync` and `--repl-pending-limit` bound the
+  resources one master spends on its replicas.
+- Replication counters and link state in `INFO replication`: `sync_full`,
+  `sync_partial_ok`, `sync_partial_err`, `replication_apply_errors`,
+  `reconnect_attempts`, `master_link_state` and `master_last_error`.
+- A persistence job in CI that runs the crash, replication, replication
+  authentication and snapshot checks in a short mode.
 
 ### Fixed
 
+- A partial resynchronisation queues its `+CONTINUE` header before any published
+  byte: the header and the backlog range are queued under the lock that orders
+  the stream, so a replica can no longer read a command before the header.
+- A full synchronisation no longer wipes the replica's data set before the
+  snapshot has been validated. The incoming sections are staged and only
+  replace the live data set once every checksum has been verified, so a broken
+  transfer leaves the old data set intact and the replica keeps serving reads
+  while it synchronises.
+- A promoted replica stops and joins its replication thread before the
+  promotion returns, so no command from the old stream is applied afterwards,
+  and it gets a fresh replication id.
+- A command from the master's stream that cannot be applied now fails the link
+  and forces a fresh synchronisation instead of advancing the offset past it.
+- A write that could not be journalled returns `MISCONF Errors writing to the
+  append only file: <reason>` instead of `OK`. Later writes stay rejected until
+  the journal recovers; `INFO persistence` reports the failure and the error
+  count.
+- The replication backlog honours its configured size, and a replica that
+  cannot keep up with it is disconnected instead of buffering without bound.
 - `SET NX/XX`, `SETNX` and `KEEPTTL` are now atomic: the condition, TTL
   inheritance and insert happen under one segment write lock.
 - `RENAME`/`RENAMENX` lock both segments in index order, so readers never observe

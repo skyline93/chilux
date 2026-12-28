@@ -141,7 +141,7 @@ impl Segment {
     ///
     /// Returns the acknowledgement receiver under `appendfsync always`; the caller waits
     /// after releasing the lock.
-    pub(super) fn log(&mut self, record: Record) -> Option<Receiver<()>> {
+    pub(super) fn log(&mut self, record: Record) -> Option<Receiver<Ack>> {
         let handle = self.log.as_ref()?;
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -161,6 +161,26 @@ impl Segment {
             return None;
         }
         rx
+    }
+
+    /// Append an absolute effect to the journal with a caller-supplied
+    /// acknowledgement channel.
+    ///
+    /// A bulk operation shares one channel across many records, so the cost of
+    /// a full synchronisation does not grow with the number of keys.
+    pub(super) fn log_shared(&mut self, record: Record, ack: Option<Sender<Ack>>) {
+        let Some(handle) = self.log.as_ref() else {
+            return;
+        };
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let msg = LogMsg::Entry(LogEntry {
+            seg: self.index,
+            seq,
+            record,
+            ack,
+        });
+        let _ = handle.tx.send(msg);
     }
 
     /// Cancel a timer node and release its key copy from the accounting.
@@ -415,6 +435,10 @@ impl Segment {
 /// `(key, value, absolute Unix expiry)`.
 pub type ShardRecords = Vec<(Vec<u8>, Vec<u8>, u64)>;
 
+/// One staged record: `(key, value, absolute Unix expiry)`, where an expiry of
+/// `0` means the key does not expire.
+pub type StagedRecord = (Vec<u8>, Vec<u8>, u64);
+
 /// Memory breakdown for `INFO memory` (bytes).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryBreakdown {
@@ -492,6 +516,8 @@ pub struct Db {
     pub(super) run_id: String,
     pub(super) persistence: OnceLock<Arc<Persistence>>,
     pub(super) logging: AtomicBool,
+    /// Reject writes while this server follows a master.
+    pub(super) replica_read_only: AtomicBool,
 }
 
 /// Previous scrape used to derive `instantaneous_*` values.

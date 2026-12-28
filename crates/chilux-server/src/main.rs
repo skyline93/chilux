@@ -13,7 +13,7 @@ use chilux_net::Backend;
 use chilux_server::config::Config;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use chilux_server::uring_server;
-use chilux_server::{config, dispatch, evloop, metrics, persist, server, shared};
+use chilux_server::{config, dispatch, evloop, metrics, persist, replication, server, shared};
 
 #[cfg(all(feature = "mimalloc-alloc", feature = "jemalloc-alloc"))]
 compile_error!("choose at most one global allocator: mimalloc-alloc / jemalloc-alloc");
@@ -106,7 +106,25 @@ fn main() -> ExitCode {
         }
     };
     db.set_requirepass(&requirepass);
+    db.set_replica_read_only(cfg.replica_read_only);
     warn_on_public_bind(&cfg.bind);
+
+    let masterauth = match cfg.resolved_masterauth() {
+        Ok(password) => password,
+        Err(err) => {
+            eprintln!("chilux: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(replication) = db.replication() {
+        replication.set_masterauth(masterauth);
+        replication.set_limits(replication::ReplicationLimits {
+            backlog_size: cfg.repl_backlog_size,
+            pending_limit: cfg.effective_repl_pending_limit(),
+            max_replicas: cfg.max_replicas,
+            max_fullsync: cfg.repl_max_fullsync,
+        });
+    }
 
     if let Some((host, port)) = &cfg.replicaof {
         match db.replication().map(|repl| repl.replicaof(host, *port)) {

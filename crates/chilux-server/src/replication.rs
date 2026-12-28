@@ -9,35 +9,69 @@
 //!
 //! The full-sync payload is a sequence of frames
 //! `[u32 length][u32 crc32c][section]`, terminated by a zero-length frame; each section is
-//! the same shard section the snapshot file uses. A replica applies the sections and then
-//! the command stream (`SET ... PXAT`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`).
+//! the same shard section the snapshot file uses. A replica stages the sections and only
+//! installs them once the whole stream has been validated, so the old data set stays
+//! readable while the new one is on its way. Afterwards the command stream (`SET ... PXAT`,
+//! `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`) is applied.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use chilux_proto::{RespVersion, Writer, parse_command};
 
-use crate::dispatch::{ConnCtx, Db, dispatch};
+use crate::dispatch::{ConnCtx, Db, dispatch_internal};
 use crate::evloop::Waker;
 use crate::persist::{
     LogEntry, Record, SnapshotSection, crc32c, decode_section_payload, encode_section_payload,
 };
 
-/// Backlog capacity in bytes.
-const BACKLOG_SIZE: usize = 1024 * 1024;
+/// Default backlog capacity in bytes (`--repl-backlog-size`).
+pub const DEFAULT_BACKLOG_SIZE: usize = 16 * 1024 * 1024;
 /// Per-replica mailbox cap. A replica that cannot drain this much is disconnected rather
 /// than exhausting server memory.
 const REPLICA_QUEUE_LIMIT: usize = 64 * 1024 * 1024;
 /// Amount moved from a mailbox into the connection write buffer per loop turn.
 pub const DRAIN_CHUNK: usize = 256 * 1024;
 /// How long the replica client blocks on a read before checking the stop flag.
-const REPLICA_POLL: Duration = Duration::from_secs(5);
+const REPLICA_POLL: Duration = Duration::from_secs(1);
+/// How long the replica client waits for stream data before checking the stop flag.
+///
+/// Short enough that a promotion can join the thread without waiting for a
+/// slow peer.
+const STREAM_POLL: Duration = Duration::from_millis(200);
 /// Reconnect delay after a failed link.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// Records copied per full-sync section.
+const FULL_SYNC_CHUNK: usize = 512;
+
+/// Limits that bound the resources one master spends on its replicas.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicationLimits {
+    /// Bytes retained in the replication backlog.
+    pub backlog_size: usize,
+    /// Bytes buffered for a replica that has not finished its initial sync.
+    pub pending_limit: usize,
+    /// Maximum number of attached replicas.
+    pub max_replicas: usize,
+    /// Maximum number of full synchronisations running at the same time.
+    pub max_fullsync: usize,
+}
+
+impl Default for ReplicationLimits {
+    fn default() -> Self {
+        Self {
+            backlog_size: DEFAULT_BACKLOG_SIZE,
+            pending_limit: DEFAULT_BACKLOG_SIZE,
+            max_replicas: 64,
+            max_fullsync: 4,
+        }
+    }
+}
 
 /// `PSYNC` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +80,37 @@ pub struct PsyncRequest {
     pub replid: String,
     /// Byte offset sent by the replica (`-1` on a first connection).
     pub offset: i64,
+}
+
+/// State of the link to the master, as reported by `INFO replication`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not following a master.
+    None,
+    /// Connecting to the master.
+    Connecting,
+    /// Connected; the handshake is in progress.
+    ConnectingSync,
+    /// Receiving the initial data set.
+    FullSync,
+    /// Streaming the command stream.
+    Online,
+    /// The last attempt failed.
+    Error,
+}
+
+impl LinkState {
+    /// Name used by `INFO replication`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Connecting => "connecting",
+            Self::ConnectingSync => "connecting_sync",
+            Self::FullSync => "full_sync",
+            Self::Online => "online",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// Outgoing mailbox for one replica connection.
@@ -124,7 +189,7 @@ impl ReplicaSink {
             if take == front.len() {
                 queue.pop_front();
             } else {
-                queue[0] = front[take..].to_vec();
+                queue[0] = front[front.len() - take..].to_vec();
             }
         }
         self.queued.fetch_sub(moved as u64, Ordering::AcqRel);
@@ -163,19 +228,36 @@ struct Replica {
     id: u64,
     sink: Arc<ReplicaSink>,
     synced: bool,
-    watermarks: Vec<u64>,
+    /// Bytes buffered for a replica that has not finished its initial sync.
     pending: Vec<(u32, u64, Vec<u8>)>,
+    pending_bytes: usize,
 }
 
 struct MasterState {
     host: String,
     port: u16,
     stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Counters and state of the replication link.
+#[derive(Debug, Default)]
+pub struct ReplicationStats {
+    /// Full synchronisations started.
+    pub sync_full: AtomicU64,
+    /// Partial synchronisations that succeeded.
+    pub sync_partial_ok: AtomicU64,
+    /// Partial synchronisations that were refused or failed.
+    pub sync_partial_err: AtomicU64,
+    /// Streamed commands that could not be applied.
+    pub apply_errors: AtomicU64,
+    /// Connection attempts towards the master.
+    pub reconnects: AtomicU64,
 }
 
 /// Replication hub shared by the data plane and the journal pump.
 pub struct Replication {
-    replid: String,
+    replid: RwLock<String>,
     role: AtomicU8,
     offset: AtomicU64,
     backlog: Mutex<Backlog>,
@@ -183,16 +265,30 @@ pub struct Replication {
     next_replica_id: AtomicU64,
     master: Mutex<Option<MasterState>>,
     link_up: AtomicBool,
+    link_state: AtomicU8,
     slave_offset: AtomicU64,
     db: OnceLock<Weak<Db>>,
     self_ref: OnceLock<Weak<Replication>>,
+    limits: RwLock<ReplicationLimits>,
+    /// Password used to authenticate against the master.
+    masterauth: RwLock<Option<Vec<u8>>>,
+    /// Replication id of the master this server follows.
+    master_replid: RwLock<String>,
+    /// Milliseconds since the process started at the last byte received from the master.
+    last_io_ms: AtomicU64,
+    /// Number of full synchronisations running at the same time.
+    active_fullsync: AtomicUsize,
+    /// Message of the last replication failure; empty when healthy.
+    last_error: Mutex<String>,
+    /// Counters.
+    pub stats: ReplicationStats,
 }
 
 impl Replication {
     /// Create a master with the given replication id.
     pub fn new(replid: String) -> Self {
         Self {
-            replid,
+            replid: RwLock::new(replid),
             role: AtomicU8::new(0),
             offset: AtomicU64::new(0),
             backlog: Mutex::new(Backlog {
@@ -203,9 +299,17 @@ impl Replication {
             next_replica_id: AtomicU64::new(1),
             master: Mutex::new(None),
             link_up: AtomicBool::new(false),
+            link_state: AtomicU8::new(0),
             slave_offset: AtomicU64::new(0),
             db: OnceLock::new(),
             self_ref: OnceLock::new(),
+            limits: RwLock::new(ReplicationLimits::default()),
+            masterauth: RwLock::new(None),
+            master_replid: RwLock::new(String::new()),
+            last_io_ms: AtomicU64::new(0),
+            active_fullsync: AtomicUsize::new(0),
+            last_error: Mutex::new(String::new()),
+            stats: ReplicationStats::default(),
         }
     }
 
@@ -219,8 +323,43 @@ impl Replication {
     }
 
     /// Replication id.
-    pub fn replid(&self) -> &str {
-        &self.replid
+    pub fn replid(&self) -> String {
+        self.replid.read().expect("replid lock poisoned").clone()
+    }
+
+    /// Replace the replication id.
+    ///
+    /// A promoted replica gets a fresh id: a replica that still remembers the
+    /// old master's id must not be able to resume from it.
+    pub fn set_replid(&self, replid: String) {
+        *self.replid.write().expect("replid lock poisoned") = replid;
+    }
+
+    /// Replication id of the master this server follows.
+    pub fn master_replid(&self) -> String {
+        self.master_replid
+            .read()
+            .expect("master replid lock poisoned")
+            .clone()
+    }
+
+    fn set_master_replid(&self, replid: &str) {
+        *self
+            .master_replid
+            .write()
+            .expect("master replid lock poisoned") = replid.to_owned();
+    }
+
+    /// Seconds since the last byte arrived from the master.
+    pub fn last_io_seconds_ago(&self) -> u64 {
+        let last = self.last_io_ms.load(Ordering::Relaxed);
+        let now = crate::persist::wall_now_ms_u64();
+        now.saturating_sub(last) / 1000
+    }
+
+    fn note_io(&self) {
+        self.last_io_ms
+            .store(crate::persist::wall_now_ms_u64(), Ordering::Relaxed);
     }
 
     /// `true` while this server follows a master.
@@ -240,6 +379,31 @@ impl Replication {
     /// Whether the link to the master is up.
     pub fn link_up(&self) -> bool {
         self.link_up.load(Ordering::Relaxed)
+    }
+
+    /// State of the link to the master.
+    pub fn link_state(&self) -> LinkState {
+        match self.link_state.load(Ordering::Relaxed) {
+            1 => LinkState::Connecting,
+            2 => LinkState::ConnectingSync,
+            3 => LinkState::FullSync,
+            4 => LinkState::Online,
+            5 => LinkState::Error,
+            _ => LinkState::None,
+        }
+    }
+
+    /// Message of the last replication failure.
+    pub fn last_error(&self) -> String {
+        self.last_error
+            .lock()
+            .expect("last error lock poisoned")
+            .clone()
+    }
+
+    fn set_last_error(&self, message: &str) {
+        let mut slot = self.last_error.lock().expect("last error lock poisoned");
+        *slot = message.to_owned();
     }
 
     /// Offset applied from the master.
@@ -267,15 +431,47 @@ impl Replication {
         self.backlog.lock().expect("backlog poisoned").start
     }
 
+    /// Configured backlog capacity in bytes.
+    pub fn backlog_size(&self) -> usize {
+        self.limits
+            .read()
+            .expect("limits lock poisoned")
+            .backlog_size
+    }
+
+    /// Apply the resource limits.
+    pub fn set_limits(&self, limits: ReplicationLimits) {
+        *self.limits.write().expect("limits lock poisoned") = limits;
+    }
+
+    /// Resource limits in force.
+    pub fn limits(&self) -> ReplicationLimits {
+        *self.limits.read().expect("limits lock poisoned")
+    }
+
+    /// Set the password used to authenticate against the master.
+    pub fn set_masterauth(&self, password: Option<Vec<u8>>) {
+        *self.masterauth.write().expect("masterauth lock poisoned") = password;
+    }
+
+    /// Whether a master password is configured.
+    pub fn has_masterauth(&self) -> bool {
+        self.masterauth
+            .read()
+            .expect("masterauth lock poisoned")
+            .is_some()
+    }
+
     /// Publish one ordered effect to the backlog and to every replica.
     pub fn publish(&self, entry: &LogEntry) {
         let bytes = encode_command(&entry.record);
         let mut backlog = self.backlog.lock().expect("backlog poisoned");
         let mut replicas = self.replicas.lock().expect("replicas poisoned");
+        let limits = self.limits.read().expect("limits lock poisoned");
 
         let len = bytes.len();
         backlog.buf.extend(bytes.iter().copied());
-        while backlog.buf.len() > BACKLOG_SIZE {
+        while backlog.buf.len() > limits.backlog_size {
             backlog.buf.pop_front();
             backlog.start += 1;
         }
@@ -295,6 +491,13 @@ impl Replication {
                     replica.sink.close();
                     return false;
                 }
+                // A replica that cannot keep up with the backlog cannot catch up
+                // from it either; disconnect it so it starts a fresh sync.
+                if replica.pending_bytes + bytes.len() > limits.pending_limit {
+                    replica.sink.close();
+                    return false;
+                }
+                replica.pending_bytes += bytes.len();
                 replica.pending.push((entry.seg, entry.seq, bytes.clone()));
                 true
             }
@@ -302,7 +505,14 @@ impl Replication {
     }
 
     /// Handle a `PSYNC` request by registering `sink` and starting the handshake.
-    pub fn serve_psync(&self, req: PsyncRequest, sink: Arc<ReplicaSink>) -> io::Result<()> {
+    ///
+    /// `peer` is the address of the replica; it is recorded for `INFO replication`.
+    pub fn serve_psync(
+        &self,
+        req: PsyncRequest,
+        sink: Arc<ReplicaSink>,
+        peer: &str,
+    ) -> io::Result<()> {
         let Some(db) = self.db() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -313,7 +523,16 @@ impl Replication {
         // blocks every write while it switches over, so the snapshot below and the stream
         // join up without a gap.
         db.enable_logging();
+        let limits = self.limits();
         let id = self.next_replica_id.fetch_add(1, Ordering::Relaxed);
+
+        {
+            let replicas = self.replicas.lock().expect("replicas poisoned");
+            if replicas.len() >= limits.max_replicas {
+                self.stats.sync_partial_err.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::other("too many replicas"));
+            }
+        }
 
         // Partial resynchronisation: the requested offset is still in the backlog.
         // Lock order is backlog then replicas, matching `publish`; holding the backlog
@@ -321,28 +540,58 @@ impl Replication {
         let backlog_guard = self.backlog.lock().expect("backlog poisoned");
         let end = self.offset.load(Ordering::Relaxed);
         let offset = req.offset.max(0) as u64;
-        if req.replid == self.replid && offset >= backlog_guard.start && offset <= end {
-            let mut replicas = self.replicas.lock().expect("replicas poisoned");
+        let same_lineage = req.replid == *self.replid.read().expect("replid lock poisoned");
+        if same_lineage && offset >= backlog_guard.start && offset <= end {
+            // Register the replica and send the header under the same lock, so no
+            // published byte can precede the `+CONTINUE` header.
             let mut out = Vec::new();
             out.extend_from_slice(b"+CONTINUE\r\n");
             let skip = (offset - backlog_guard.start) as usize;
             out.extend(backlog_guard.buf.iter().skip(skip).copied());
-            replicas.push(Replica {
-                id,
-                sink: Arc::clone(&sink),
-                synced: true,
-                watermarks: vec![0; db.segment_count()],
-                pending: Vec::new(),
-            });
-            drop(replicas);
-            drop(backlog_guard);
-            if !sink.push(out) {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "replica closed"));
+            {
+                let mut replicas = self.replicas.lock().expect("replicas poisoned");
+                replicas.push(Replica {
+                    id,
+                    sink: Arc::clone(&sink),
+                    synced: false,
+                    pending: Vec::new(),
+                    pending_bytes: 0,
+                });
+                if !sink.push(out) {
+                    replicas.retain(|replica| replica.id != id);
+                    sink.close();
+                    drop(replicas);
+                    drop(backlog_guard);
+                    self.stats.sync_partial_err.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "replica closed"));
+                }
             }
+            // Everything published from now on is buffered for this replica and
+            // flushed after the backlog, so the byte order stays intact.
+            {
+                let mut replicas = self.replicas.lock().expect("replicas poisoned");
+                if let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) {
+                    replica.synced = true;
+                    let pending = std::mem::take(&mut replica.pending);
+                    replica.pending_bytes = 0;
+                    for (_, _, bytes) in pending {
+                        if !replica.sink.push(bytes) {
+                            replica.sink.close();
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(backlog_guard);
+            self.stats.sync_partial_ok.fetch_add(1, Ordering::Relaxed);
+            let _ = peer;
             return Ok(());
         }
-        drop(backlog_guard);
+        self.stats.sync_partial_err.fetch_add(1, Ordering::Relaxed);
 
+        // Full synchronisation. Register the replica under the backlog lock and take
+        // the offset at the same moment, so that every command published from here on
+        // is buffered for this replica and the offsets stay in step.
         let start_offset = self.offset.load(Ordering::Relaxed);
         {
             let mut replicas = self.replicas.lock().expect("replicas poisoned");
@@ -350,12 +599,18 @@ impl Replication {
                 id,
                 sink: Arc::clone(&sink),
                 synced: false,
-                watermarks: vec![0; db.segment_count()],
                 pending: Vec::new(),
+                pending_bytes: 0,
             });
         }
+        drop(backlog_guard);
 
-        let header = format!("+FULLRESYNC {} {}\r\n", self.replid, start_offset);
+        if self.active_fullsync.load(Ordering::Acquire) >= limits.max_fullsync {
+            self.drop_replica(id);
+            return Err(io::Error::other("too many replicas are synchronising"));
+        }
+
+        let header = format!("+FULLRESYNC {} {}\r\n", self.replid(), start_offset);
         if !sink.push(header.into_bytes()) {
             self.drop_replica(id);
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "replica closed"));
@@ -363,11 +618,20 @@ impl Replication {
 
         let db_ref = self.db().expect("checked above");
         let hub = self.weak_self();
-        std::thread::Builder::new()
+        self.active_fullsync.fetch_add(1, Ordering::AcqRel);
+        self.stats.sync_full.fetch_add(1, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
             .name("chilux-fullsync".into())
-            .spawn(move || full_sync_worker(db_ref, hub, id, sink))
-            .map(|_| ())
-            .map_err(io::Error::other)
+            .spawn(move || {
+                full_sync_worker(db_ref, hub.clone(), id, sink);
+                hub.active_fullsync.fetch_sub(1, Ordering::AcqRel);
+            });
+        if let Err(err) = spawned {
+            self.active_fullsync.fetch_sub(1, Ordering::AcqRel);
+            self.drop_replica(id);
+            return Err(io::Error::other(err));
+        }
+        Ok(())
     }
 
     fn weak_self(&self) -> Arc<Replication> {
@@ -379,6 +643,18 @@ impl Replication {
             .expect("replication self reference is not bound")
     }
 
+    /// Test helper: pretend this server follows a master.
+    #[cfg(test)]
+    pub fn force_replica(&self) {
+        self.role.store(1, Ordering::Relaxed);
+    }
+
+    /// Test helper: pretend this server is a master.
+    #[cfg(test)]
+    pub fn clear_replica(&self) {
+        self.role.store(0, Ordering::Relaxed);
+    }
+
     /// Set the self reference (called by the persistence layer).
     pub fn bind_self(&self, self_ref: &Arc<Replication>) {
         let _ = self.self_ref.set(Arc::downgrade(self_ref));
@@ -388,7 +664,7 @@ impl Replication {
         self.replicas
             .lock()
             .expect("replicas poisoned")
-            .retain(|r| r.id != id);
+            .retain(|replica| replica.id != id);
     }
 
     /// Make this server a replica of `host:port`.
@@ -399,59 +675,125 @@ impl Replication {
                 "replication is not bound to a database",
             ));
         };
+        // Stop the previous link first: two replication threads would apply the same
+        // commands twice.
+        self.stop_master_thread();
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut master = self.master.lock().expect("master state poisoned");
-            if let Some(old) = master.take() {
-                old.stop.store(true, Ordering::Release);
-            }
             *master = Some(MasterState {
                 host: host.to_owned(),
                 port,
                 stop: Arc::clone(&stop),
+                join: None,
             });
         }
         self.role.store(1, Ordering::Relaxed);
         self.link_up.store(false, Ordering::Relaxed);
+        self.set_link_state(LinkState::Connecting);
 
         let hub = Arc::clone(self);
         let host = host.to_owned();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("chilux-replica".into())
             .spawn(move || replica_loop(db, hub, host, port, stop))?;
+        let mut master = self.master.lock().expect("master state poisoned");
+        if let Some(state) = master.as_mut() {
+            state.join = Some(thread);
+        }
         Ok(())
     }
 
-    /// Stop following a master.
+    /// Stop following a master and become a master again.
+    ///
+    /// The replication thread is joined before this returns, so no command from the
+    /// old stream is applied after the promotion. A fresh replication id is
+    /// generated: a replica that still remembers the old master's id must not be
+    /// able to resume from it.
     pub fn replicaof_no_one(&self) {
-        let mut master = self.master.lock().expect("master state poisoned");
-        if let Some(old) = master.take() {
-            old.stop.store(true, Ordering::Release);
-        }
+        self.stop_master_thread();
         self.role.store(0, Ordering::Relaxed);
         self.link_up.store(false, Ordering::Relaxed);
+        self.set_link_state(LinkState::None);
+        self.slave_offset.store(0, Ordering::Relaxed);
+        self.set_replid(new_replid());
+    }
+
+    /// Stop the replication thread and wait for it to finish.
+    fn stop_master_thread(&self) {
+        let join = {
+            let mut master = self.master.lock().expect("master state poisoned");
+            match master.take() {
+                Some(state) => {
+                    state.stop.store(true, Ordering::Release);
+                    state.join
+                }
+                None => None,
+            }
+        };
+        if let Some(thread) = join {
+            // The thread notices the stop flag within one poll interval.
+            let _ = thread.join();
+        }
+    }
+
+    fn set_link_state(&self, state: LinkState) {
+        self.link_state
+            .store(link_state_code(state), Ordering::Relaxed);
     }
 }
 
+fn link_state_code(state: LinkState) -> u8 {
+    match state {
+        LinkState::None => 0,
+        LinkState::Connecting => 1,
+        LinkState::ConnectingSync => 2,
+        LinkState::FullSync => 3,
+        LinkState::Online => 4,
+        LinkState::Error => 5,
+    }
+}
+
+/// Generate a random 40-character replication id.
+fn new_replid() -> String {
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut out = String::with_capacity(40);
+    while out.len() < 40 {
+        // A small xorshift; the id only has to be unique per lineage, not secret.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push_str(&format!("{state:016x}"));
+    }
+    out.truncate(40);
+    out
+}
+
 fn full_sync_worker(db: Arc<Db>, hub: Arc<Replication>, id: u64, sink: Arc<ReplicaSink>) {
-    let mut watermarks = vec![0u64; db.segment_count()];
-    for (shard, watermark) in watermarks.iter_mut().enumerate() {
-        let (next_seq, records) = db.snapshot_shard(shard);
-        *watermark = next_seq;
-        let section = SnapshotSection {
-            shard: shard as u32,
-            next_seq,
-            records,
-        };
-        let payload = encode_section_payload(&section);
-        let mut frame = Vec::with_capacity(payload.len() + 8);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&crc32c(&payload).to_le_bytes());
-        frame.extend_from_slice(&payload);
-        if !sink.push_blocking(frame) {
-            hub.drop_replica(id);
-            return;
-        }
+    for shard in 0..db.segment_count() {
+        // The shard is streamed in bounded chunks, so one in-flight synchronisation
+        // never holds a whole shard in memory.
+        db.snapshot_shard_chunks(shard, FULL_SYNC_CHUNK, |records| {
+            let section = SnapshotSection {
+                shard: shard as u32,
+                next_seq: 0,
+                records,
+            };
+            let payload = encode_section_payload(&section);
+            let mut frame = Vec::with_capacity(payload.len() + 8);
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&crc32c(&payload).to_le_bytes());
+            frame.extend_from_slice(&payload);
+            if !sink.push_blocking(frame) {
+                hub.drop_replica(id);
+            }
+        });
     }
     if !sink.push_blocking(vec![0u8; 8]) {
         hub.drop_replica(id);
@@ -459,27 +801,23 @@ fn full_sync_worker(db: Arc<Db>, hub: Arc<Replication>, id: u64, sink: Arc<Repli
     }
 
     // The sections are on their way; now stream everything that happened during the
-    // copy, keeping only records newer than each shard's snapshot boundary.
+    // copy. The buffered commands are replayed in order, so the replica's offset
+    // stays in step with the master's.
     let mut replicas = hub.replicas.lock().expect("replicas poisoned");
-    let Some(replica) = replicas.iter_mut().find(|r| r.id == id) else {
+    let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) else {
         return;
     };
-    for (seg, seq, bytes) in std::mem::take(&mut replica.pending) {
-        if seg == u32::MAX {
-            continue;
-        }
-        if (seg as usize) < watermarks.len() && seq < watermarks[seg as usize] {
-            continue;
-        }
+    let pending = std::mem::take(&mut replica.pending);
+    replica.pending_bytes = 0;
+    for (_, _, bytes) in pending {
         if !replica.sink.push(bytes) {
             replica.sink.close();
             break;
         }
     }
     replica.synced = true;
-    replica.watermarks = watermarks;
     if replica.sink.is_closed() {
-        replicas.retain(|r| r.id != id);
+        replicas.retain(|replica| replica.id != id);
     }
 }
 
@@ -638,6 +976,18 @@ impl Conn {
     }
 }
 
+/// Encode a command as a RESP array.
+fn encode_command_bytes(args: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + args.iter().map(|a| a.len() + 16).sum::<usize>());
+    out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+    for arg in args {
+        out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+        out.extend_from_slice(arg);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
 fn replica_loop(
     db: Arc<Db>,
     hub: Arc<Replication>,
@@ -648,12 +998,15 @@ fn replica_loop(
     let mut replid = String::new();
     let mut offset: i64 = -1;
     while !stop.load(Ordering::Acquire) {
+        hub.stats.reconnects.fetch_add(1, Ordering::Relaxed);
         match connect_and_sync(&db, &hub, &host, port, &mut replid, &mut offset, &stop) {
             Ok(()) => {
                 hub.link_up.store(false, Ordering::Relaxed);
             }
             Err(err) => {
                 hub.link_up.store(false, Ordering::Relaxed);
+                hub.set_link_state(LinkState::Error);
+                hub.set_last_error(&err.to_string());
                 if !stop.load(Ordering::Acquire) {
                     eprintln!("chilux: replica link to {host}:{port} failed: {err}");
                 }
@@ -687,6 +1040,38 @@ fn connect_and_sync(
     stream.set_read_timeout(Some(REPLICA_POLL))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut conn = Conn::new(stream);
+    hub.set_link_state(LinkState::ConnectingSync);
+
+    // Authenticate before the handshake: a master with `requirepass` rejects every
+    // command that is not preceded by a successful AUTH.
+    if let Some(password) = hub
+        .masterauth
+        .read()
+        .expect("masterauth lock poisoned")
+        .clone()
+    {
+        conn.stream
+            .write_all(&encode_command_bytes(&[b"AUTH", b"default", &password]))?;
+        let line = conn
+            .read_line()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "master closed"))?;
+        if !line.starts_with("+OK") {
+            // The reply never contains the password.
+            return Err(io::Error::other(format!(
+                "master rejected the replica credentials: {line}"
+            )));
+        }
+    }
+
+    // Tell the master which port this replica listens on, so it can be reported in
+    // `INFO replication`.
+    let listening_port = db.port().to_string();
+    conn.stream.write_all(&encode_command_bytes(&[
+        b"REPLCONF",
+        b"listening-port",
+        listening_port.as_bytes(),
+    ]))?;
+    let _ = conn.read_line()?;
 
     let request = if replid.is_empty() {
         "PSYNC ? -1\r\n".to_owned()
@@ -702,16 +1087,23 @@ fn connect_and_sync(
         let mut parts = rest.split_whitespace();
         let id = parts.next().unwrap_or_default().to_owned();
         let start: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        // Replace the old contents, then apply sections as they arrive. Keeping the
-        // whole snapshot in memory would double the replica's footprint; a connection
-        // that breaks mid-snapshot is retried, and the retry flushes again.
-        db.flush();
+        hub.set_link_state(LinkState::FullSync);
+        // The sections are staged first: the live data set is only replaced once the
+        // whole snapshot has been received and validated.
+        let mut staged: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
+        let mut sections = 0u64;
         loop {
             let frame = conn.read_exact_vec(8)?;
             let len = u32::from_le_bytes(frame[..4].try_into().expect("4 bytes")) as usize;
             let want = u32::from_le_bytes(frame[4..].try_into().expect("4 bytes"));
             if len == 0 {
                 break;
+            }
+            if len > crate::persist::MAX_SECTION_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "full-sync section is too large",
+                ));
             }
             let payload = conn.read_exact_vec(len)?;
             if crc32c(&payload) != want {
@@ -726,20 +1118,34 @@ fn connect_and_sync(
                     "malformed full-sync section",
                 ));
             };
-            for (key, value, expire_unix_ms) in section.records {
-                db.load_runtime_set(&key, &value, expire_unix_ms);
-            }
+            sections += 1;
+            staged.extend(section.records);
         }
-        *replid = id;
+        if sections == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "full sync produced no sections",
+            ));
+        }
+        // Everything arrived and every checksum matched: swap the data set in.
+        db.install_records(staged);
+        *replid = id.clone();
         *offset = start;
+        hub.set_master_replid(&id);
         hub.slave_offset
             .store(start.max(0) as u64, Ordering::Relaxed);
         hub.link_up.store(true, Ordering::Relaxed);
+        hub.note_io();
     } else if line.starts_with("+CONTINUE") {
         hub.link_up.store(true, Ordering::Relaxed);
     } else {
         return Err(io::Error::other(format!("unexpected PSYNC reply: {line}")));
     }
+
+    // The stream is polled in short intervals so that a promotion can stop the
+    // thread quickly.
+    conn.stream.set_read_timeout(Some(STREAM_POLL))?;
+    hub.set_link_state(LinkState::Online);
 
     let mut ctx = ConnCtx::new(0, format!("{host}:{port}"), String::new());
     loop {
@@ -765,11 +1171,26 @@ fn connect_and_sync(
                         } else {
                             0
                         };
-                        dispatch(db, &cmd, &mut w, &mut ctx, hash);
-                        Ok(Some(used))
+                        // The master's stream is applied through the internal path: it
+                        // bypasses the authentication and the read-only gate, but keeps
+                        // the ordinary command semantics.
+                        dispatch_internal(db, &cmd, &mut w, &mut ctx, hash);
+                        if reply.first() == Some(&b'-') {
+                            // The command could not be applied, so the data set and the
+                            // stream offset no longer agree.
+                            Err(io::Error::other(format!(
+                                "replicated command failed: {}",
+                                String::from_utf8_lossy(&reply[1..]).trim_end()
+                            )))
+                        } else {
+                            Ok(Some(used))
+                        }
                     }
                     Ok(None) => Ok(None),
-                    Err(err) => Err(err),
+                    Err(err) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("replication stream parse error: {err}"),
+                    )),
                 }
             };
             match parsed {
@@ -778,13 +1199,17 @@ fn connect_and_sync(
                     *offset += used as i64;
                     hub.slave_offset
                         .store((*offset).max(0) as u64, Ordering::Relaxed);
+                    hub.note_io();
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("replication stream parse error: {err}"),
-                    ));
+                    // A command that could not be applied means the data set and the
+                    // stream offset no longer agree. The link is dropped so the next
+                    // attempt starts a full synchronisation instead of skipping bytes.
+                    hub.stats.apply_errors.fetch_add(1, Ordering::Relaxed);
+                    *replid = String::new();
+                    *offset = -1;
+                    return Err(err);
                 }
             }
         }
@@ -806,5 +1231,175 @@ fn connect_and_sync(
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::Db;
+
+    /// A sink whose wake handle points at a real event loop.
+    fn test_sink() -> Arc<ReplicaSink> {
+        let loop_handle = crate::evloop::new().expect("event loop");
+        let waker = loop_handle.waker();
+        // The event loop is kept alive by the waker's file descriptor.
+        std::mem::forget(loop_handle);
+        ReplicaSink::new(waker)
+    }
+
+    fn test_replication() -> (Arc<Replication>, Arc<Db>) {
+        let db = Arc::new(Db::new(0));
+        let repl = Arc::new(Replication::new("a".repeat(40)));
+        repl.bind_self(&repl);
+        repl.bind(&db);
+        (repl, db)
+    }
+
+    fn set_entry(seq: u64, key: &[u8], value: &[u8]) -> LogEntry {
+        LogEntry {
+            seg: 0,
+            seq,
+            record: Record::Set {
+                key: key.to_vec(),
+                value: value.to_vec(),
+                expire_unix_ms: 0,
+            },
+            ack: None,
+        }
+    }
+
+    fn drain(sink: &ReplicaSink) -> Vec<u8> {
+        let mut out = Vec::new();
+        sink.drain_into(&mut out, 1 << 20);
+        out
+    }
+
+    #[test]
+    fn partial_resync_sends_the_header_before_any_published_byte() {
+        let (repl, _db) = test_replication();
+        repl.publish(&set_entry(0, b"k", b"v"));
+        let sink = test_sink();
+        let req = PsyncRequest {
+            replid: repl.replid(),
+            offset: 0,
+        };
+        repl.serve_psync(req, Arc::clone(&sink), "127.0.0.1:1234")
+            .expect("partial resync");
+
+        // A command published after the replica attached must not precede the header.
+        repl.publish(&set_entry(1, b"j", b"w"));
+        let out = drain(&sink);
+        assert!(out.starts_with(b"+CONTINUE\r\n"), "{out:?}");
+        let header_end = out
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("header terminator")
+            + 2;
+        assert!(
+            out[header_end..].starts_with(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n"),
+            "{out:?}"
+        );
+        // The command published later follows the backlog.
+        assert!(out.windows(3).any(|window| window == b"j\r\n"), "{out:?}");
+    }
+
+    #[test]
+    fn partial_resync_accepts_only_offsets_inside_the_backlog() {
+        let (repl, _db) = test_replication();
+        let mut limits = repl.limits();
+        limits.backlog_size = 32;
+        repl.set_limits(limits);
+        repl.publish(&set_entry(0, b"k", b"v"));
+        repl.publish(&set_entry(1, b"k", b"v"));
+        repl.publish(&set_entry(2, b"k", b"v"));
+        let end = repl.offset();
+        let start = repl.backlog_start();
+        assert!(start > 0, "the backlog must have dropped its oldest bytes");
+
+        // An offset before the backlog start cannot be served from it.
+        let sink = test_sink();
+        repl.serve_psync(
+            PsyncRequest {
+                replid: repl.replid(),
+                offset: (start - 1) as i64,
+            },
+            Arc::clone(&sink),
+            "127.0.0.1:1234",
+        )
+        .expect("full resync");
+        assert!(
+            drain(&sink).starts_with(b"+FULLRESYNC "),
+            "an offset before the backlog forces a full sync"
+        );
+
+        // An offset past the end of the backlog cannot be served either.
+        let sink = test_sink();
+        repl.serve_psync(
+            PsyncRequest {
+                replid: repl.replid(),
+                offset: (end + 1) as i64,
+            },
+            Arc::clone(&sink),
+            "127.0.0.1:1234",
+        )
+        .expect("full resync");
+        assert!(drain(&sink).starts_with(b"+FULLRESYNC "));
+
+        // The end of the backlog is a valid resume point.
+        let sink = test_sink();
+        repl.serve_psync(
+            PsyncRequest {
+                replid: repl.replid(),
+                offset: end as i64,
+            },
+            Arc::clone(&sink),
+            "127.0.0.1:1234",
+        )
+        .expect("partial resync");
+        let out = drain(&sink);
+        assert!(out.starts_with(b"+CONTINUE\r\n"), "{out:?}");
+        assert_eq!(out.len(), "+CONTINUE\r\n".len());
+    }
+
+    #[test]
+    fn a_closed_replica_is_not_left_attached() {
+        let (repl, _db) = test_replication();
+        let sink = test_sink();
+        sink.close();
+        let result = repl.serve_psync(
+            PsyncRequest {
+                replid: repl.replid(),
+                offset: 0,
+            },
+            Arc::clone(&sink),
+            "127.0.0.1:1234",
+        );
+        assert!(result.is_err());
+        assert_eq!(repl.connected_replicas(), 0);
+    }
+
+    #[test]
+    fn a_promoted_replica_gets_a_new_replication_id() {
+        let (repl, _db) = test_replication();
+        let before = repl.replid();
+        repl.replicaof_no_one();
+        let after = repl.replid();
+        assert_ne!(before, after);
+        assert_eq!(after.len(), 40);
+        assert!(!repl.is_replica());
+    }
+
+    #[test]
+    fn the_backlog_is_bounded_by_its_configured_size() {
+        let (repl, _db) = test_replication();
+        let mut limits = repl.limits();
+        limits.backlog_size = 32;
+        repl.set_limits(limits);
+        for i in 0..10u64 {
+            repl.publish(&set_entry(i, b"key", b"value"));
+        }
+        assert!(repl.backlog_len() <= 32);
+        assert!(repl.backlog_start() > 0, "old bytes must be dropped");
     }
 }

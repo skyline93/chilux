@@ -31,6 +31,10 @@ pub struct Config {
     pub requirepass: String,
     /// Read the password from this file instead of the command line.
     pub requirepass_file: Option<String>,
+    /// Password used to authenticate against the master; empty disables it.
+    pub masterauth: String,
+    /// Read the master password from this file instead of the command line.
+    pub masterauth_file: Option<String>,
     /// Eviction policy.
     pub maxmemory_policy: EvictionPolicy,
     /// Log commands slower than this many microseconds; a negative value disables the slow log.
@@ -53,6 +57,18 @@ pub struct Config {
     pub appendfsync: FsyncPolicy,
     /// Follow this master at startup.
     pub replicaof: Option<(String, u16)>,
+    /// Reject writes on a replica (`replica-read-only`).
+    pub replica_read_only: bool,
+    /// Replication backlog capacity in bytes.
+    pub repl_backlog_size: usize,
+    /// Seconds without traffic from a replica before the link is considered dead.
+    pub repl_timeout_secs: u64,
+    /// Maximum number of replicas that may attach.
+    pub max_replicas: usize,
+    /// Maximum number of full synchronisations running at the same time.
+    pub repl_max_fullsync: usize,
+    /// Maximum number of bytes buffered for a replica that has not finished syncing.
+    pub repl_pending_limit: usize,
     /// Print help and exit.
     pub show_help: bool,
     /// Print the version and exit.
@@ -77,6 +93,8 @@ impl Default for Config {
             proto_max_bulk_len: 512 * 1024 * 1024,
             requirepass: String::new(),
             requirepass_file: None,
+            masterauth: String::new(),
+            masterauth_file: None,
             maxmemory_policy: EvictionPolicy::NoEviction,
             slowlog_threshold_us: 10_000,
             slowlog_max_len: 128,
@@ -88,6 +106,12 @@ impl Default for Config {
             appendfilename: "appendonly.aof".to_owned(),
             appendfsync: FsyncPolicy::EverySec,
             replicaof: None,
+            replica_read_only: true,
+            repl_backlog_size: 16 * 1024 * 1024,
+            repl_timeout_secs: 60,
+            max_replicas: 64,
+            repl_max_fullsync: 4,
+            repl_pending_limit: 0,
             show_help: false,
             show_version: false,
             healthcheck: false,
@@ -188,6 +212,8 @@ impl Config {
                 }
                 "--requirepass" => cfg.requirepass = value,
                 "--requirepass-file" => cfg.requirepass_file = Some(value),
+                "--masterauth" => cfg.masterauth = value,
+                "--masterauth-file" => cfg.masterauth_file = Some(value),
                 "--maxmemory-policy" => {
                     cfg.maxmemory_policy = EvictionPolicy::from_str(&value).map_err(|_| {
                         ConfigError::InvalidValue {
@@ -220,6 +246,24 @@ impl Config {
                 "--replicaof" => {
                     cfg.replicaof = parse_replicaof(&flag, &value, has_inline, &mut it)?;
                 }
+                "--replica-read-only" => {
+                    cfg.replica_read_only = parse_bool(&flag, &value)?;
+                }
+                "--repl-backlog-size" => {
+                    cfg.repl_backlog_size = parse_size(&flag, &value)?;
+                }
+                "--repl-timeout" => {
+                    cfg.repl_timeout_secs = parse_u64(&flag, &value)?;
+                }
+                "--max-replicas" => {
+                    cfg.max_replicas = parse_usize(&flag, &value)?;
+                }
+                "--repl-max-fullsync" => {
+                    cfg.repl_max_fullsync = parse_usize(&flag, &value)?;
+                }
+                "--repl-pending-limit" => {
+                    cfg.repl_pending_limit = parse_size(&flag, &value)?;
+                }
                 other => return Err(ConfigError::UnknownFlag(other.to_owned())),
             }
         }
@@ -227,6 +271,27 @@ impl Config {
         if cfg.maxclients == 0 {
             return Err(ConfigError::InvalidValue {
                 flag: "--maxclients".to_owned(),
+                value: "0".to_owned(),
+                reason: "expected a positive integer",
+            });
+        }
+        if cfg.repl_backlog_size == 0 {
+            return Err(ConfigError::InvalidValue {
+                flag: "--repl-backlog-size".to_owned(),
+                value: "0".to_owned(),
+                reason: "expected a positive size",
+            });
+        }
+        if cfg.max_replicas == 0 {
+            return Err(ConfigError::InvalidValue {
+                flag: "--max-replicas".to_owned(),
+                value: "0".to_owned(),
+                reason: "expected a positive integer",
+            });
+        }
+        if cfg.repl_max_fullsync == 0 {
+            return Err(ConfigError::InvalidValue {
+                flag: "--repl-max-fullsync".to_owned(),
                 value: "0".to_owned(),
                 reason: "expected a positive integer",
             });
@@ -295,6 +360,53 @@ impl Config {
         Ok(self.requirepass.clone().into_bytes())
     }
 
+    /// Resolve the password used to authenticate against the master.
+    ///
+    /// Precedence mirrors [`Self::resolved_requirepass`]: `--masterauth-file`, then
+    /// `CHILUX_MASTERAUTH`, then `--masterauth`. The flag is visible in the process
+    /// list, so deployments should prefer the file or the environment.
+    pub fn resolved_masterauth(&self) -> Result<Option<Vec<u8>>, ConfigError> {
+        if let Some(path) = &self.masterauth_file {
+            let mut data = std::fs::read(path).map_err(|_| ConfigError::InvalidValue {
+                flag: "--masterauth-file".to_owned(),
+                value: path.clone(),
+                reason: "cannot read the master password file",
+            })?;
+            while data.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                data.pop();
+            }
+            if data.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    flag: "--masterauth-file".to_owned(),
+                    value: path.clone(),
+                    reason: "the master password file is empty; use an empty --masterauth to disable it",
+                });
+            }
+            return Ok(Some(data));
+        }
+        if let Ok(value) = std::env::var("CHILUX_MASTERAUTH") {
+            if !value.is_empty() {
+                return Ok(Some(value.into_bytes()));
+            }
+        }
+        if self.masterauth.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.masterauth.clone().into_bytes()))
+    }
+
+    /// Bytes a replica may buffer while it has not finished its initial sync.
+    ///
+    /// `0` means "the backlog size": a replica that cannot keep up with the
+    /// backlog cannot catch up from it either.
+    pub fn effective_repl_pending_limit(&self) -> usize {
+        if self.repl_pending_limit == 0 {
+            self.repl_backlog_size
+        } else {
+            self.repl_pending_limit
+        }
+    }
+
     /// Effective data-plane thread count.
     ///
     /// `0` means automatic: the P-core count on macOS and the available parallelism elsewhere.
@@ -324,6 +436,8 @@ fn is_value_flag(flag: &str) -> bool {
             | "--proto-max-bulk-len"
             | "--requirepass"
             | "--requirepass-file"
+            | "--masterauth"
+            | "--masterauth-file"
             | "--maxmemory-policy"
             | "--slowlog-log-slower-than"
             | "--slowlog-max-len"
@@ -335,6 +449,12 @@ fn is_value_flag(flag: &str) -> bool {
             | "--appendfilename"
             | "--appendfsync"
             | "--replicaof"
+            | "--replica-read-only"
+            | "--repl-backlog-size"
+            | "--repl-timeout"
+            | "--max-replicas"
+            | "--repl-max-fullsync"
+            | "--repl-pending-limit"
     )
 }
 
@@ -496,6 +616,8 @@ OPTIONS:
   --proto-max-bulk-len <SIZE>     Largest accepted bulk string (1mb..512mb), default 512mb
   --requirepass <PASSWORD>        Require AUTH from new connections
   --requirepass-file <PATH>       Read the password from a file (preferred over --requirepass)
+  --masterauth <PASSWORD>         Password used to authenticate against the master
+  --masterauth-file <PATH>        Read the master password from a file (preferred over --masterauth)
   --maxmemory-policy <NAME>       noeviction|allkeys-lru|allkeys-random|volatile-lru|volatile-ttl|volatile-random
   --slowlog-log-slower-than <US>  Log commands slower than this many microseconds; negative disables, default 10000
   --slowlog-max-len <N>           Maximum number of slow-log entries, default 128
@@ -507,6 +629,12 @@ OPTIONS:
   --appendfilename <NAME>         Journal file name, default appendonly.aof
   --appendfsync <POLICY>          always|everysec|no, default everysec
   --replicaof <HOST> <PORT>       Follow a master at startup
+  --replica-read-only <yes|no>    Reject writes on a replica, default yes
+  --repl-backlog-size <SIZE>      Replication backlog capacity, default 16mb
+  --repl-timeout <SECONDS>        Drop a replica that has not acknowledged for this long, default 60
+  --max-replicas <N>              Maximum number of attached replicas, default 64
+  --repl-max-fullsync <N>         Maximum number of concurrent full synchronisations, default 4
+  --repl-pending-limit <SIZE>     Bytes buffered for a replica that is still syncing, default the backlog size
   --healthcheck                   Connect to the local port and send PING; used as a container health check
   --enable-debug-command          Allow blocking DEBUG subcommands such as DEBUG SLEEP
   -h, --help                      Print this help
