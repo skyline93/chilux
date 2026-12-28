@@ -91,20 +91,31 @@ pub(crate) fn cmd_bgrewriteaof(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     if persistence
         .status
         .aof_rewrite_in_progress
-        .load(Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
     {
         return w.error(b"ERR Background append only file rewriting already in progress");
     }
-    // The rewrite runs in its own thread; the reply says it started.
-    match std::thread::Builder::new()
+    // The rewrite runs in its own thread; the reply says it started. The
+    // in-progress flag is claimed here, before the reply, so an immediate
+    // INFO from the client already sees the rewrite as running.
+    let worker = std::sync::Arc::clone(&persistence);
+    let spawned = std::thread::Builder::new()
         .name("chilux-aof-rewrite".into())
         .spawn(move || {
-            if let Err(err) = persistence.rewrite_aof() {
+            if let Err(err) = worker.run_claimed_rewrite() {
                 eprintln!("chilux: append-only rewrite failed: {err}");
             }
-        }) {
+        });
+    match spawned {
         Ok(_) => w.simple(b"Background append only file rewriting started"),
-        Err(_) => w.error(b"ERR cannot start the append-only rewrite"),
+        Err(_) => {
+            persistence
+                .status
+                .aof_rewrite_in_progress
+                .store(false, Ordering::Release);
+            w.error(b"ERR cannot start the append-only rewrite")
+        }
     }
 }
 

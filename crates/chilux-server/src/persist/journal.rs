@@ -207,12 +207,6 @@ impl Persistence {
     /// the copy starts, and every effect after it is still queued for the new
     /// journal, so no effect is lost across the switch.
     pub fn rewrite_aof(self: &Arc<Self>) -> io::Result<u64> {
-        let Some(aof_tx) = self.aof_tx.clone() else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the append-only journal is not enabled",
-            ));
-        };
         if self
             .status
             .aof_rewrite_in_progress
@@ -223,17 +217,38 @@ impl Persistence {
                 "an append-only rewrite is already running",
             ));
         }
-        struct Reset(Arc<PersistStatus>);
-        impl Drop for Reset {
+        self.run_claimed_rewrite()
+    }
+
+    /// Run a rewrite that the caller has already claimed by setting
+    /// `aof_rewrite_in_progress` with `compare_exchange`.
+    ///
+    /// The caller has therefore returned "started" to the client before the
+    /// rewrite thread can run, so the status transitions are visible in the
+    /// order a polling client expects: the previous result stays readable while
+    /// the rewrite runs, and the new result is stored before the in-progress
+    /// flag is cleared.
+    pub fn run_claimed_rewrite(self: &Arc<Self>) -> io::Result<u64> {
+        let Some(aof_tx) = self.aof_tx.clone() else {
+            self.status
+                .aof_rewrite_in_progress
+                .store(false, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the append-only journal is not enabled",
+            ));
+        };
+        let started = std::time::Instant::now();
+        self.status.aof_rewrites.fetch_add(1, Ordering::Relaxed);
+        struct Finish(Arc<PersistStatus>);
+        impl Drop for Finish {
             fn drop(&mut self) {
                 self.0
                     .aof_rewrite_in_progress
                     .store(false, Ordering::Release);
             }
         }
-        let _reset = Reset(Arc::clone(&self.status));
-        let started = std::time::Instant::now();
-        self.status.aof_rewrites.fetch_add(1, Ordering::Relaxed);
+        let _finish = Finish(Arc::clone(&self.status));
 
         let Some(db) = self.db() else {
             self.status.aof_rewrite_ok.store(false, Ordering::Release);
@@ -246,14 +261,14 @@ impl Persistence {
         self.status
             .last_aof_rewrite_ms
             .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-        self.status
-            .aof_rewrite_ok
-            .store(result.is_ok(), Ordering::Release);
         if result.is_ok() {
             self.status
                 .aof_base_size
                 .store(self.aof_current_size(), Ordering::Relaxed);
         }
+        self.status
+            .aof_rewrite_ok
+            .store(result.is_ok(), Ordering::Release);
         result
     }
 
