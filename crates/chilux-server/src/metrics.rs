@@ -216,7 +216,10 @@ mod tests {
         let (status, body) = route(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", &db);
         assert_eq!(status, "200 OK");
         assert!(body.contains("chilux_up 1"));
-        assert!(body.contains("chilux_build_info{version=\"0.1.0\""));
+        assert!(body.contains(&format!(
+            "chilux_build_info{{version=\"{}\"",
+            env!("CARGO_PKG_VERSION")
+        )));
         assert!(body.contains("chilux_slowlog_length 0"));
         assert!(body.contains("chilux_replication_connected_replicas 0"));
         assert!(body.contains("chilux_persistence_aof_enabled 0"));

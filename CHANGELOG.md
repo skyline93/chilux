@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - Snapshots (`SAVE`, `BGSAVE`, `LASTSAVE`) in a versioned, CRC32C-checked shard format,
@@ -47,6 +49,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Snapshots are written in format version 2, with the replication id, epoch,
   stream offset and journal watermark in the header; version 1 files are still
   read.
+- The slow log times commands with a calibrated cycle counter (TSC on x86_64,
+  the virtual counter on aarch64, `Instant` fallback) and `GET` takes one
+  segment read lock per command.
+- A pinned upstream Redis TCL test subset runs in CI (`tests/tcl/run.sh`),
+  documented in `docs/compatibility.md`.
+- The v0.2 benchmark report (`docs/bench-reports/v0.2.md`) and the benchmark
+  runner profile (`docs/bench-env.md`).
 
 ### Fixed
 

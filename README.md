@@ -9,10 +9,12 @@ low tail latency, multi-core throughput and compact per-key memory usage.
 
 ## Project status
 
-v0.1.0 was the first release. The current tree covers the string data type, expiry,
-eviction, observability, packaging, snapshots, an append-only journal and master-replica
-replication (the last three are not in the 0.1.0 tag). Transactions, Pub/Sub, Lua
-scripting, cluster mode and non-string data types are not implemented yet.
+v0.2.0 is the current release. It covers the string data type, expiry, eviction,
+observability, packaging, staged snapshots, an append-only journal with background
+rewrite, master-replica replication with authentication and read-only replicas, a
+configuration file and a Unix domain socket. Transactions, Pub/Sub, Lua scripting,
+cluster mode, non-string data types and automatic failover (`WAIT`, sentinel) are not
+implemented yet.
 
 ## Requirements
 
@@ -31,10 +33,14 @@ scripting, cluster mode and non-string data types are not implemented yet.
 - **Allocator selection**: mimalloc (default) or jemalloc at build time.
 - **Observability**: Redis-style `INFO` sections, `SLOWLOG`, `CLIENT LIST`/`CLIENT KILL`,
   and a Prometheus `/metrics` endpoint.
-- **Persistence**: shard-by-shard snapshots (`SAVE`, `BGSAVE`) and an append-only journal
-  with `appendfsync always|everysec|no` and crash recovery.
+- **Persistence**: shard-by-shard snapshots (`SAVE`, `BGSAVE`, format version 2) and an
+  append-only journal with `appendfsync always|everysec|no`, crash recovery and
+  `BGREWRITEAOF` with automatic rewrite thresholds.
 - **Replication**: full and partial synchronisation, `REPLICAOF`, read-only replicas,
-  master authentication with `masterauth`, and manual promotion.
+  master authentication with `masterauth`, `REPLCONF ACK` lag reporting, and manual
+  promotion.
+- **Configuration file and Unix socket**: `--config` / `CONFIG REWRITE` in the Redis
+  layout, and `--unixsocket` for local-only deployments.
 - **Static binary**: builds as a self-contained Linux binary with musl for containers and
   minimal hosts.
 
@@ -142,6 +148,9 @@ See [docs/observability.md](docs/observability.md) for details.
 - [Observability](docs/observability.md)
 - [Deployment](docs/deployment.md)
 - [Benchmarking](docs/benchmarking.md)
+- [Compatibility](docs/compatibility.md)
+- [Benchmark environment](docs/bench-env.md)
+- [v0.2 benchmark report](docs/bench-reports/v0.2.md)
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
