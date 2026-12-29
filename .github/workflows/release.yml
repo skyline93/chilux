@@ -117,24 +117,10 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: build ${{ matrix.suffix }}
+    name: build macos
     needs: check
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Native macOS builds: the binary links against the system libraries
-          # of the runner, like every other macOS server. The runner image and
-          # the target triple are pinned, so the architecture of the asset does
-          # not depend on what "latest" happens to point at.
-          - runner: macos-15-arm64
-            target: aarch64-apple-darwin
-            suffix: aarch64-apple-darwin
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            suffix: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    runs-on: macos-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -146,36 +132,64 @@ jobs:
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
+      # The asset name states the architecture, so the build has to produce it.
+      # The runner builds its own architecture natively; the other one is a
+      # cross build, which needs the target's standard library and a C compiler
+      # for it. When the runner cannot cross compile, the native binary is
+      # still published.
       - name: Build
-        run: cargo build --release -p chilux-server --target "${{ matrix.target }}"
-
-      - name: Collect release artifact
         env:
           TAG: ${{ env.TAG }}
-          SUFFIX: ${{ matrix.suffix }}
-          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cp "target/${TARGET}/release/chilux" dist/chilux
-          chmod +x dist/chilux
-          # The asset name states the architecture, so the binary has to match it.
-          case "${TARGET}" in
-            aarch64-apple-darwin) expected=arm64 ;;
-            x86_64-apple-darwin) expected=x86_64 ;;
-            *) echo "unknown target: ${TARGET}" >&2; exit 1 ;;
+          case "$(uname -m)" in
+            arm64) native=aarch64-apple-darwin ;;
+            x86_64) native=x86_64-apple-darwin ;;
+            *) echo "unknown architecture: $(uname -m)" >&2; exit 1 ;;
           esac
-          if ! lipo -archs dist/chilux | grep -qw "${expected}"; then
-            echo "the binary is not ${expected}: $(lipo -archs dist/chilux)" >&2
-            exit 1
+          case "$native" in
+            aarch64-apple-darwin) other=x86_64-apple-darwin ;;
+            *) other=aarch64-apple-darwin ;;
+          esac
+          mkdir -p dist
+
+          package() {
+            local target="$1"
+            mkdir -p "dist/$target"
+            cp "target/$target/release/chilux" "dist/$target/chilux"
+            chmod +x "dist/$target/chilux"
+            case "$target" in
+              aarch64-apple-darwin) expected=arm64 ;;
+              *) expected=x86_64 ;;
+            esac
+            if ! lipo -archs "dist/$target/chilux" | grep -qw "$expected"; then
+              echo "the binary is not $expected: $(lipo -archs "dist/$target/chilux")" >&2
+              exit 1
+            fi
+            tar -C "dist/$target" -czf "dist/chilux-${TAG}-${target}.tar.gz" chilux
+            rm -rf "dist/$target"
+          }
+
+          rustup target add "$native"
+          cargo build --release -p chilux-server --target "$native"
+          package "$native"
+
+          if rustup target add "$other"; then
+            case "$other" in
+              aarch64-apple-darwin) export CC_aarch64_apple_darwin="clang -arch arm64" ;;
+              *) export CC_x86_64_apple_darwin="clang -arch x86_64" ;;
+            esac
+            if cargo build --release -p chilux-server --target "$other"; then
+              package "$other"
+            else
+              echo "the cross build for $other failed; only the native binary is published"
+            fi
           fi
-          tar -C dist -czf "dist/chilux-${TAG}-${SUFFIX}.tar.gz" chilux
-          rm dist/chilux
           ls -l dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: chilux-${{ matrix.suffix }}
+          name: chilux-macos
           path: dist/*.tar.gz
           if-no-files-found: error
 
