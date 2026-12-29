@@ -63,6 +63,12 @@ impl Server {
                 return true;
             };
 
+            // A client that waits for a deferred reply runs no further command:
+            // the commands behind it would answer before the deferred one.
+            if client.ctx.blocked.is_some() {
+                return true;
+            }
+
             // Borrow the read buffer (read-only) and write buffer (writable) together: replies go
             // straight into the connection's write buffer, avoiding an intermediate buffer and a
             // full copy (an expensive copy for large values).

@@ -153,6 +153,16 @@ def main() -> int:
             str(replies),
         )
 
+        print("wait: the commands behind a deferred reply keep their order")
+        # The wait blocks (there is one replica, not two), so the commands
+        # behind it have to wait for its reply.
+        replies = mc.pipeline([("SET", "q", "2"), ("WAIT", "2", "500"), ("GET", "q")])
+        check(
+            "the replies are in order",
+            replies == [b"OK", 1, b"2"],
+            str(replies),
+        )
+
         print("wait: a timeout answers with the count")
         started = time.perf_counter()
         count = mc.command("WAIT", "2", "300")

@@ -122,6 +122,11 @@ impl Server {
                 client.conn.consume(consumed);
                 return;
             }
+            // A client that waits for a deferred reply runs no further command:
+            // the commands behind it would answer before the deferred one.
+            if client.ctx.blocked.is_some() {
+                return;
+            }
             client.ctx.last_active = Instant::now();
             client.ctx.rbuf_len = client.conn.read_len();
             client.ctx.rbuf_cap = client.conn.read_capacity();
