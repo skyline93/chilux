@@ -25,6 +25,9 @@ struct BatchItem<'a> {
     /// Whether the first argument should be prefetched as a key (commands with at least two
     /// arguments are all treated as keyed).
     hot: bool,
+    /// Offset just past the command, used to leave the commands that follow a
+    /// deferred reply in the read buffer.
+    end: usize,
 }
 
 /// Parse and execute every complete command in `buf`, appending replies to `wbuf`.
@@ -55,10 +58,13 @@ pub fn process_buffer(
         let mut batch: [Option<BatchItem<'_>>; PREFETCH_BATCH] = Default::default();
         let mut n = 0;
         let mut parse_err = None;
+        // The parse position runs ahead of the consumed position: a command
+        // that defers its reply hands the commands after it back.
+        let mut parse_off = off;
 
         // First pass: parse and issue slot prefetches only; no state is modified.
         while n < PREFETCH_BATCH {
-            match parse_command(buf, off) {
+            match parse_command(buf, parse_off) {
                 Ok(Some((cmd, used))) => {
                     // GET takes a single read guard for its prefetch and lookup, so
                     // the batch prefetch passes skip it.
@@ -71,8 +77,13 @@ pub fn process_buffer(
                     } else {
                         0
                     };
-                    batch[n] = Some(BatchItem { cmd, hash, hot });
-                    off += used;
+                    parse_off += used;
+                    batch[n] = Some(BatchItem {
+                        cmd,
+                        hash,
+                        hot,
+                        end: parse_off,
+                    });
                     n += 1;
                 }
                 Ok(None) => break,
@@ -82,6 +93,8 @@ pub fn process_buffer(
                 }
             }
         }
+        // The whole batch is consumed, unless a command defers its reply.
+        off = parse_off;
 
         if n == 0 && parse_err.is_none() {
             break; // partial command; wait for more bytes
@@ -105,6 +118,7 @@ pub fn process_buffer(
         let mut last_tick = (slow_threshold_us >= 0).then(chilux_time::now_ns);
         for slot in &mut batch[..n] {
             let Some(item) = slot.take() else { break };
+            let end = item.end;
             let mut w = Writer::new(&mut *wbuf, version);
             dispatch(db, &item.cmd, &mut w, ctx, item.hash);
             executed += 1;
@@ -129,6 +143,12 @@ pub fn process_buffer(
             }
             if ctx.closing {
                 break;
+            }
+            if ctx.blocked.is_some() {
+                // The reply is deferred: the commands after it wait for it, so
+                // they stay in the read buffer.
+                off = end;
+                break 'outer;
             }
         }
         db.add_commands(executed);

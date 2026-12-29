@@ -6,6 +6,12 @@ commands. See [commands.md](commands.md) for the complete list. Commands that
 are not implemented answer `ERR unknown command`, like Redis does for a command
 it does not know.
 
+## Deviations from Redis
+
+| Command | Difference |
+|---|---|
+| `WAIT` on a replica | Redis refuses the command with an error; chilux answers with the number of downstream replicas, which is `0` because cascading is out of scope. The behaviour on a master matches Redis. |
+
 ## Upstream Redis test suite
 
 A subset of the upstream Redis TCL test suite runs against chilux in CI. The

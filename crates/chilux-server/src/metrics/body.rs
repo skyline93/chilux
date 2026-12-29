@@ -42,6 +42,12 @@ pub(super) fn body(db: &Db) -> String {
         "Currently open client connections.",
         stats.connected_clients,
     );
+    gauge(
+        &mut out,
+        "chilux_blocked_clients",
+        "Clients that wait for a deferred reply.",
+        db.waits().len(),
+    );
     counter(
         &mut out,
         "chilux_total_connections_received_total",
@@ -189,6 +195,27 @@ pub(super) fn body(db: &Db) -> String {
         "Whether the link to the master is up.",
         u8::from(link_up),
     );
+    // The state of the link to the master, as a one-hot gauge: exactly one of
+    // the series carries the current state.
+    out.push_str("# HELP chilux_replication_link_state State of the link to the master.\n");
+    out.push_str("# TYPE chilux_replication_link_state gauge\n");
+    let link_state = replication.map_or(crate::replication::LinkState::None, |replication| {
+        replication.link_state()
+    });
+    for state in [
+        crate::replication::LinkState::None,
+        crate::replication::LinkState::Connecting,
+        crate::replication::LinkState::ConnectingSync,
+        crate::replication::LinkState::FullSync,
+        crate::replication::LinkState::Online,
+        crate::replication::LinkState::Error,
+    ] {
+        out.push_str(&format!(
+            "chilux_replication_link_state{{state=\"{}\"}} {}\n",
+            state.as_str(),
+            u8::from(state == link_state)
+        ));
+    }
     gauge(
         &mut out,
         "chilux_replication_master_offset_bytes",
@@ -252,6 +279,74 @@ pub(super) fn body(db: &Db) -> String {
         replication.map_or(0, |replication| {
             replication.stats.reconnects.load(Ordering::Relaxed)
         }),
+    );
+    // The lag of every attached replica. The byte lag is the distance between
+    // the master's stream offset and the offset the replica acknowledged; the
+    // time lag is the age of that acknowledgement.
+    out.push_str("# HELP chilux_replication_replica_lag_bytes Byte distance between the master and a replica.\n");
+    out.push_str("# TYPE chilux_replication_replica_lag_bytes gauge\n");
+    out.push_str("# HELP chilux_replication_replica_lag_seconds Age of the last acknowledgement of a replica.\n");
+    out.push_str("# TYPE chilux_replication_replica_lag_seconds gauge\n");
+    out.push_str(
+        "# HELP chilux_replication_replica_ack_offset_bytes Offset a replica acknowledged.\n",
+    );
+    out.push_str("# TYPE chilux_replication_replica_ack_offset_bytes gauge\n");
+    let wall_now = crate::persist::wall_now_ms_u64();
+    let max_lag_seconds = replicas
+        .iter()
+        .map(|replica| {
+            if replica.last_ack_ms == 0 {
+                0
+            } else {
+                wall_now.saturating_sub(replica.last_ack_ms) / 1000
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    gauge(
+        &mut out,
+        "chilux_replication_max_lag_seconds",
+        "Age of the oldest acknowledgement among the attached replicas.",
+        max_lag_seconds,
+    );
+    for replica in replicas {
+        let label = escape_label(&replica.addr);
+        let lag = master_offset.saturating_sub(replica.ack_offset);
+        let lag_seconds = if replica.last_ack_ms == 0 {
+            0
+        } else {
+            wall_now.saturating_sub(replica.last_ack_ms) / 1000
+        };
+        out.push_str(&format!(
+            "chilux_replication_replica_lag_bytes{{addr=\"{label}\"}} {lag}\n"
+        ));
+        out.push_str(&format!(
+            "chilux_replication_replica_lag_seconds{{addr=\"{label}\"}} {lag_seconds}\n"
+        ));
+        out.push_str(&format!(
+            "chilux_replication_replica_ack_offset_bytes{{addr=\"{label}\"}} {}\n",
+            replica.ack_offset
+        ));
+    }
+    gauge(
+        &mut out,
+        "chilux_replication_good_replicas",
+        "Replicas that acknowledged recently enough to count as good.",
+        replication.map_or(0, |replication| {
+            replication.good_replicas(db.min_replicas_max_lag())
+        }),
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_min_replicas_to_write",
+        "Good replicas a master needs before it accepts a write.",
+        db.min_replicas_to_write(),
+    );
+    gauge(
+        &mut out,
+        "chilux_replication_min_replicas_max_lag_seconds",
+        "Age of the last acknowledgement that still counts as good.",
+        db.min_replicas_max_lag(),
     );
 
     // The persistence families are always exposed, so a scrape sees the same
@@ -332,6 +427,20 @@ fn counter(out: &mut String, name: &str, help: &str, value: impl std::fmt::Displ
     out.push_str(&format!(
         "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
     ));
+}
+
+/// Escape a Prometheus label value.
+fn escape_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Name of the allocator selected at compile time.

@@ -96,9 +96,10 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
     let clients = format!(
         "connected_clients:{}\r\ncluster_connections:0\r\nmaxclients:{}\r\n\
          client_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\n\
-         blocked_clients:0\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n",
+         blocked_clients:{}\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n",
         stats.connected_clients,
         db.maxclients(),
+        db.waits().len(),
     );
 
     let memory = format!(
@@ -224,43 +225,58 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
         let error_line = if last_error.is_empty() {
             String::new()
         } else {
-            format!("master_last_error:{last_error}\r\n")
+            format!("last_error:{last_error}\r\n")
         };
+        let wall_now = crate::persist::wall_now_ms_u64();
         if let Some((host, port)) = repl.master() {
+            // A replica knows the master's stream only as far as it has applied
+            // it, so the applied offset is the master's offset from this point
+            // of view.
+            let applied = repl.slave_offset();
             format!(
                 "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
                  master_link_status:{}\r\nmaster_last_io_seconds_ago:{}\r\n\
                  master_sync_in_progress:{sync_in_progress}\r\n\
                  master_link_down_since_seconds:{}\r\nslave_read_only:{}\r\n\
-                 slave_repl_offset:{}\r\nconnected_slaves:0\r\n\
-                 master_replid:{}\r\nmaster_repl_offset:{}\r\n\
-                 repl_backlog_active:{backlog_active}\r\nrepl_backlog_size:{backlog_size}\r\n\
-                 repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n{error_line}\
-                 master_link_state:{}\r\n",
+                 slave_repl_offset:{applied}\r\nmaster_repl_offset:{applied}\r\n\
+                 connected_slaves:0\r\n\
+                 master_replid:{}\r\n\
+{error_line}\
+                 master_link_state:{}\r\n\
+                 reconnect_attempts_total:{}\r\n\
+                 sync_full_total:{}\r\nsync_partial_total:{}\r\n",
                 if repl.link_up() { "up" } else { "down" },
                 repl.last_io_seconds_ago(),
                 repl.link_down_since_seconds(),
                 u8::from(db.replica_read_only()),
-                repl.slave_offset(),
                 repl.master_replid(),
-                repl.offset(),
-                repl.backlog_start(),
-                repl.backlog_len(),
                 repl.link_state().as_str(),
+                repl.stats.reconnects.load(Ordering::Relaxed),
+                repl.stats.sync_full.load(Ordering::Relaxed),
+                repl.stats.sync_partial_ok.load(Ordering::Relaxed),
             )
         } else {
             let replicas = repl.replica_info();
             let mut replica_lines = String::new();
             for (index, replica) in replicas.iter().enumerate() {
                 let lag = repl.offset().saturating_sub(replica.ack_offset);
+                // The time lag is the age of the last acknowledgement; a replica
+                // that never acknowledged has not reported yet.
+                let lag_seconds = if replica.last_ack_ms == 0 {
+                    0
+                } else {
+                    wall_now.saturating_sub(replica.last_ack_ms) / 1000
+                };
                 replica_lines.push_str(&format!(
-                    "slave{}:ip={},port={},state={},offset={},lag={}\r\n",
+                    "slave{}:ip={},port={},state={},offset={},lag={},lag_seconds={},last_ack_ms={}\r\n",
                     index,
                     replica.addr,
                     replica.port,
                     replica.state.as_str(),
                     replica.ack_offset,
                     lag,
+                    lag_seconds,
+                    replica.last_ack_ms,
                 ));
             }
             format!(
@@ -268,9 +284,12 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
                  master_replid:{}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n\
                  master_repl_offset:{}\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:{backlog_active}\r\n\
                  repl_backlog_size:{backlog_size}\r\nrepl_backlog_first_byte_offset:{}\r\n\
-                 repl_backlog_histlen:{}\r\n{error_line}\
+                 repl_backlog_histlen:{}\r\n\
+{error_line}\
                  sync_full:{}\r\nsync_partial_ok:{}\r\nsync_partial_err:{}\r\n\
-                 replication_apply_errors:{}\r\nreconnect_attempts:{}\r\n{replica_lines}",
+                 replication_apply_errors:{}\r\nreconnect_attempts:{}\r\n\
+                 min_replicas_to_write:{}\r\nmin_replicas_max_lag:{}\r\n\
+{replica_lines}",
                 repl.connected_replicas(),
                 repl.replid(),
                 repl.offset(),
@@ -281,6 +300,8 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
                 repl.stats.sync_partial_err.load(Ordering::Relaxed),
                 repl.stats.apply_errors.load(Ordering::Relaxed),
                 repl.stats.reconnects.load(Ordering::Relaxed),
+                db.min_replicas_to_write(),
+                db.min_replicas_max_lag(),
             )
         }
     } else {
@@ -289,7 +310,8 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
          master_replid2:0000000000000000000000000000000000000000\r\n\
          master_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\n\
          repl_backlog_size:0\r\nrepl_backlog_first_byte_offset:0\r\n\
-         repl_backlog_histlen:0\r\n"
+         repl_backlog_histlen:0\r\n\
+         min_replicas_to_write:0\r\nmin_replicas_max_lag:10\r\n"
             .to_owned()
     };
 

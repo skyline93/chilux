@@ -127,6 +127,16 @@ impl Db {
             "repl-pending-limit",
             startup.effective_repl_pending_limit(),
         );
+        config_line(
+            &mut out,
+            "min-replicas-to-write",
+            self.min_replicas_to_write(),
+        );
+        config_line(
+            &mut out,
+            "min-replicas-max-lag",
+            self.min_replicas_max_lag(),
+        );
         out
     }
 

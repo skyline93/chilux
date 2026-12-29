@@ -54,72 +54,90 @@ impl Server {
     /// The real batching lives in [`crate::pipeline::process_buffer`]; this only borrows the
     /// connection's read and write buffers together and discards the consumed prefix.
     pub(super) fn process(&mut self, token: Token) -> bool {
-        let Some(client) = self
-            .clients
-            .get_mut(token as usize)
-            .and_then(Option::as_mut)
-        else {
-            return true;
-        };
-
-        // Borrow the read buffer (read-only) and write buffer (writable) together: replies go
-        // straight into the connection's write buffer, avoiding an intermediate buffer and a
-        // full copy (an expensive copy for large values).
-        if client.replica.is_some() {
-            // A replication link only receives `REPLCONF ACK`; everything else is
-            // dropped. The input is capped so a replica cannot make the server
-            // buffer without bound.
-            let replication = self.db.replication().cloned();
-            let id = client.replica_id;
-            let consumed = {
-                let buf = client.conn.read_buf();
-                if buf.len() > REPLICA_INPUT_LIMIT {
-                    buf.len()
-                } else {
-                    replication.map_or(0, |replication| replication.consume_replica_input(id, buf))
-                }
+        let (ok, psync, deferred) = {
+            let Some(client) = self
+                .clients
+                .get_mut(token as usize)
+                .and_then(Option::as_mut)
+            else {
+                return true;
             };
-            client.conn.consume(consumed);
-            return true;
-        }
 
-        client.ctx.rbuf_len = client.conn.read_len();
-        client.ctx.rbuf_cap = client.conn.read_capacity();
-        client.ctx.wbuf_len = client.conn.output_len();
-        client.ctx.wbuf_cap = client.conn.output_capacity();
-        let already_sent = client
-            .conn
-            .output_len()
-            .saturating_sub(client.conn.backlog());
-        let (buf, wbuf) = client.conn.split();
-        let (off, ok) = process_buffer(
-            &self.db,
-            &mut client.ctx,
-            buf,
-            wbuf,
-            self.net.write_buf_max,
-            already_sent,
-        );
-        client.conn.consume(off);
-        client.ctx.wbuf_len = client.conn.output_len();
-        client.ctx.wbuf_cap = client.conn.output_capacity();
-        self.db.clients().update(
-            client.ctx.id,
-            &crate::clients::ClientUpdate {
-                name: Some(&client.ctx.name),
-                last_cmd: &client.ctx.last_cmd,
-                resp: match client.ctx.version {
-                    RespVersion::V2 => 2,
-                    RespVersion::V3 => 3,
+            // A client that waits for a deferred reply runs no further command:
+            // the commands behind it would answer before the deferred one.
+            if client.ctx.blocked.is_some() {
+                return true;
+            }
+
+            // Borrow the read buffer (read-only) and write buffer (writable) together: replies go
+            // straight into the connection's write buffer, avoiding an intermediate buffer and a
+            // full copy (an expensive copy for large values).
+            if client.replica.is_some() {
+                // A replication link only receives `REPLCONF ACK`; everything else is
+                // dropped. The input is capped so a replica cannot make the server
+                // buffer without bound.
+                let replication = self.db.replication().cloned();
+                let id = client.replica_id;
+                let consumed = {
+                    let buf = client.conn.read_buf();
+                    if buf.len() > REPLICA_INPUT_LIMIT {
+                        buf.len()
+                    } else {
+                        replication
+                            .map_or(0, |replication| replication.consume_replica_input(id, buf))
+                    }
+                };
+                client.conn.consume(consumed);
+                return true;
+            }
+
+            client.ctx.rbuf_len = client.conn.read_len();
+            client.ctx.rbuf_cap = client.conn.read_capacity();
+            client.ctx.wbuf_len = client.conn.output_len();
+            client.ctx.wbuf_cap = client.conn.output_capacity();
+            let already_sent = client
+                .conn
+                .output_len()
+                .saturating_sub(client.conn.backlog());
+            let (buf, wbuf) = client.conn.split();
+            let (off, ok) = process_buffer(
+                &self.db,
+                &mut client.ctx,
+                buf,
+                wbuf,
+                self.net.write_buf_max,
+                already_sent,
+            );
+            client.conn.consume(off);
+            client.ctx.wbuf_len = client.conn.output_len();
+            client.ctx.wbuf_cap = client.conn.output_capacity();
+            self.db.clients().update(
+                client.ctx.id,
+                &crate::clients::ClientUpdate {
+                    name: Some(&client.ctx.name),
+                    last_cmd: &client.ctx.last_cmd,
+                    resp: match client.ctx.version {
+                        RespVersion::V2 => 2,
+                        RespVersion::V3 => 3,
+                    },
+                    input_len: client.ctx.rbuf_len,
+                    output_len: client.ctx.wbuf_len,
+                    now_ms: self.db.now_ms(),
                 },
-                input_len: client.ctx.rbuf_len,
-                output_len: client.ctx.wbuf_len,
-                now_ms: self.db.now_ms(),
-            },
-        );
-        let psync = client.ctx.psync.take();
+            );
+            (
+                ok,
+                client.ctx.psync.take(),
+                // A command that defers its reply parks the client until its
+                // condition is met.
+                client.ctx.blocked.is_some(),
+            )
+        };
         if let Some(req) = psync {
             self.start_replica(token, req);
+        }
+        if deferred {
+            self.note_blocked(token);
         }
         ok
     }

@@ -63,6 +63,8 @@ pub(super) fn is_value_flag(flag: &str) -> bool {
             | "--max-replicas"
             | "--repl-max-fullsync"
             | "--repl-pending-limit"
+            | "--min-replicas-to-write"
+            | "--min-replicas-max-lag"
             | "--config"
             | "--unixsocket"
             | "--unixsocketperm"

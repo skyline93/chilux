@@ -152,6 +152,15 @@ impl ClientRegistry {
             .remove(&id);
     }
 
+    /// The entry of a connection, if it is still open.
+    pub fn get(&self, id: u64) -> Option<Arc<ClientEntry>> {
+        self.entries
+            .lock()
+            .expect("client registry poisoned")
+            .get(&id)
+            .cloned()
+    }
+
     /// Update the fields that changed.
     pub fn update(&self, id: u64, update: &ClientUpdate<'_>) {
         let entries = self.entries.lock().expect("client registry poisoned");

@@ -35,7 +35,9 @@ impl Server {
             return;
         };
         let want_write = client.conn.backlog() > 0;
-        let want_read = !client.conn.over_high_water();
+        // A client that waits for a deferred reply does not read: the commands
+        // behind it run once the reply is written.
+        let want_read = !client.conn.over_high_water() && client.ctx.blocked.is_none();
         if want_write == client.want_write && want_read == client.want_read {
             return;
         }
@@ -50,6 +52,12 @@ impl Server {
         if let Some(mut client) = self.clients.get_mut(token as usize).and_then(Option::take) {
             if let Some(sink) = &client.replica {
                 sink.close();
+            }
+            // A client that waits for a deferred reply stops waiting when its
+            // connection goes away.
+            if client.ctx.blocked.is_some() {
+                self.db.waits().remove(client.ctx.id);
+                self.forget_blocked(token);
             }
             self.db.clients().unregister(client.ctx.id);
             self.db.connection_closed();

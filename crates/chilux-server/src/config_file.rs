@@ -51,6 +51,8 @@ pub const FILE_KEYWORDS: &[(&str, usize)] = &[
     ("max-replicas", 1),
     ("repl-max-fullsync", 1),
     ("repl-pending-limit", 1),
+    ("min-replicas-to-write", 1),
+    ("min-replicas-max-lag", 1),
 ];
 
 /// One directive read from the file.

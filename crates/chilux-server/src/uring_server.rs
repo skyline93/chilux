@@ -83,6 +83,8 @@ pub struct Server {
     woke: bool,
     /// Open connections, so the idle timer does not scan the slot vector.
     open_clients: usize,
+    /// The slots of the clients that wait for a deferred reply.
+    blocked: Vec<usize>,
     accept_armed: Vec<bool>,
     accept_disabled: Vec<bool>,
     timer_armed: bool,
@@ -97,6 +99,7 @@ pub struct Server {
 
 mod accept;
 mod acceptor;
+mod blocked;
 mod client;
 mod lifecycle;
 mod replica;
@@ -163,6 +166,7 @@ impl Server {
             wake_armed: false,
             woke: false,
             open_clients: 0,
+            blocked: Vec::new(),
             accept_armed: vec![false; listeners_len],
             accept_disabled: vec![false; listeners_len],
             timer_armed: false,
@@ -222,6 +226,10 @@ impl Server {
             let batch = self.wait_batch();
             self.stats.record(ns, batch == 0);
             self.close_killed();
+            // Answer the clients whose wait expired, then write the replies
+            // that are ready.
+            self.db.expire_waits();
+            self.complete_blocked();
 
             if self.woke {
                 self.woke = false;
@@ -292,7 +300,9 @@ impl Server {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let Some(delay) = delay else {
+        // A client that waits for a reply has a deadline: the loop wakes up in
+        // time to answer it.
+        let Some(delay) = self.wait_timeout(delay) else {
             return;
         };
         // The timer only reads this Timespec until its completion returns; `timer_spec` is not rewritten meanwhile.

@@ -335,6 +335,7 @@ fn decode_batch(payload: &[u8]) -> Option<LogEntry> {
         seq,
         record,
         ack: None,
+        origin: None,
     })
 }
 
@@ -413,6 +414,7 @@ pub fn write_aof_image(path: &Path, db: &Db) -> io::Result<u64> {
                         expire_unix_ms: expire,
                     },
                     ack: None,
+                    origin: None,
                 };
                 let mut bytes = Vec::new();
                 write_batch(&mut bytes, &entry);

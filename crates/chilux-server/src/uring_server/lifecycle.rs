@@ -31,6 +31,12 @@ impl Server {
             if let Some(sink) = &client.replica {
                 sink.close();
             }
+            // A client that waits for a deferred reply stops waiting when its
+            // connection goes away.
+            if client.ctx.blocked.is_some() {
+                self.db.waits().remove(client.ctx.id);
+                self.forget_blocked(idx);
+            }
             self.db.clients().unregister(client.ctx.id);
             self.db.connection_closed();
             let _ = client.stream.shutdown(Shutdown::Both);

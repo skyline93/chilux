@@ -93,6 +93,9 @@ impl Server {
         let id = entry.id;
         let mut ctx = ConnCtx::new(id, peer, local);
         ctx.fd = stream.as_raw_fd();
+        // The origin follows this connection's writes into the replication
+        // stream, so the client can learn where its own write ended.
+        ctx.origin = Some(Arc::new(crate::wait::WriteOrigin::new(self.db.waits())));
         if self.clients.len() <= token as usize {
             self.clients.resize_with(token as usize + 1, || None);
         }

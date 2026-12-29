@@ -21,3 +21,4 @@ pub mod stream;
 pub mod sys;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 pub mod uring_server;
+pub mod wait;

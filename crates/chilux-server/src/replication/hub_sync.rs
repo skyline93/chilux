@@ -65,7 +65,10 @@ impl Replication {
                     addr: peer.to_owned(),
                     port: listening_port,
                     ack_offset: offset,
-                    last_ack_ms: 0,
+                    // The age of the acknowledgement starts when the replica
+                    // attaches, so a replica that has not acknowledged yet is
+                    // still good for the configured lag window.
+                    last_ack_ms: crate::persist::wall_now_ms_u64(),
                 });
                 if !sink.push(out) {
                     replicas.retain(|replica| replica.id != id);
@@ -117,7 +120,10 @@ impl Replication {
                 addr: peer.to_owned(),
                 port: listening_port,
                 ack_offset: 0,
-                last_ack_ms: 0,
+                // The age of the acknowledgement starts when the replica
+                // attaches, so a replica that has not acknowledged yet is still
+                // good for the configured lag window.
+                last_ack_ms: crate::persist::wall_now_ms_u64(),
             });
         }
         drop(backlog_guard);

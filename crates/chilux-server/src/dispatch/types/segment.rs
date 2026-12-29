@@ -95,6 +95,13 @@ impl Segment {
             seq,
             record,
             ack,
+            // The write path tags the entry with the connection that caused
+            // it, so the client can learn the offset its write reached in the
+            // replication stream.
+            origin: crate::wait::current_origin().map(|origin| {
+                let seq = origin.allocate();
+                crate::persist::OriginTag { origin, seq }
+            }),
         });
         if handle.tx.send(msg).is_err() {
             return None;
@@ -118,6 +125,8 @@ impl Segment {
             seq,
             record,
             ack,
+            // A bulk operation copies a data set rather than a client write.
+            origin: None,
         });
         let _ = handle.tx.send(msg);
     }

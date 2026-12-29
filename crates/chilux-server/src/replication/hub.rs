@@ -132,7 +132,48 @@ impl Replication {
 
     pub(super) fn set_last_error(&self, message: &str) {
         let mut slot = self.last_error.lock().expect("last error lock poisoned");
-        *slot = message.to_owned();
+        *slot = sanitize_error(message);
+    }
+
+    /// Number of replicas that acknowledged the given stream offset.
+    ///
+    /// Only replicas that finished their initial synchronisation count: a
+    /// replica that is still catching up has not applied the stream yet.
+    pub fn count_acks(&self, target: u64) -> usize {
+        self.replicas
+            .lock()
+            .expect("replicas poisoned")
+            .iter()
+            .filter(|replica| {
+                replica.synced && !replica.sink.is_closed() && replica.ack_offset >= target
+            })
+            .count()
+    }
+
+    /// Number of replicas that acknowledged recently enough to be trusted.
+    ///
+    /// A replica counts as good when it is online and acknowledged within
+    /// `max_lag_secs`. A limit of `0` accepts every online replica.
+    pub fn good_replicas(&self, max_lag_secs: u64) -> usize {
+        let now = crate::persist::wall_now_ms_u64();
+        let replicas = self.replicas.lock().expect("replicas poisoned");
+        replicas
+            .iter()
+            .filter(|replica| {
+                if !replica.synced || replica.sink.is_closed() {
+                    return false;
+                }
+                if max_lag_secs == 0 {
+                    return true;
+                }
+                // A replica that has not acknowledged yet is not good: it may
+                // have been attached a moment ago and still be catching up.
+                if replica.last_ack_ms == 0 {
+                    return false;
+                }
+                now.saturating_sub(replica.last_ack_ms) <= max_lag_secs.saturating_mul(1000)
+            })
+            .count()
     }
 
     /// Offset applied from the master.
@@ -201,11 +242,14 @@ impl Replication {
     }
 
     /// Publish one ordered effect to the backlog and to every replica.
-    pub fn publish(&self, entry: &LogEntry) {
+    ///
+    /// Returns the offset the entry reached in the stream, which is where the
+    /// entry ends.
+    pub fn publish(&self, entry: &LogEntry) -> u64 {
         self.publish_bytes(
             encode_command(&entry.record),
             matches!(entry.record, Record::Flush),
-        );
+        )
     }
 
     /// Publish a raw command to the replication stream.
@@ -227,7 +271,7 @@ impl Replication {
             .any(|replica| replica.synced && !replica.sink.is_closed())
     }
 
-    pub(super) fn publish_bytes(&self, bytes: Vec<u8>, is_flush: bool) {
+    pub(super) fn publish_bytes(&self, bytes: Vec<u8>, is_flush: bool) -> u64 {
         let mut backlog = self.backlog.lock().expect("backlog poisoned");
         let mut replicas = self.replicas.lock().expect("replicas poisoned");
         let limits = self.limits.read().expect("limits lock poisoned");
@@ -238,7 +282,7 @@ impl Replication {
             backlog.buf.pop_front();
             backlog.start += 1;
         }
-        self.offset.fetch_add(len as u64, Ordering::Relaxed);
+        let end = self.offset.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
 
         replicas.retain_mut(|replica| {
             if replica.sink.is_closed() {
@@ -265,18 +309,36 @@ impl Replication {
                 true
             }
         });
+        end
     }
 
     /// Record the offset a replica acknowledged.
     pub fn note_ack(&self, id: u64, offset: u64) {
-        let mut replicas = self.replicas.lock().expect("replicas poisoned");
-        if let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) {
-            // An acknowledgement may never move backwards.
-            if offset > replica.ack_offset {
-                replica.ack_offset = offset;
+        {
+            let mut replicas = self.replicas.lock().expect("replicas poisoned");
+            if let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) {
+                // An acknowledgement may never move backwards.
+                if offset > replica.ack_offset {
+                    replica.ack_offset = offset;
+                }
+                replica.last_ack_ms = crate::persist::wall_now_ms_u64();
             }
-            replica.last_ack_ms = crate::persist::wall_now_ms_u64();
         }
+        // A client may be waiting for exactly this acknowledgement.
+        self.evaluate_waits();
+    }
+
+    /// Whether a client waits for a replica to acknowledge.
+    pub fn has_waiting_client(&self) -> bool {
+        self.db().is_some_and(|db| !db.waits().is_empty())
+    }
+
+    /// Complete the clients whose condition is met.
+    fn evaluate_waits(&self) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        db.waits().evaluate(&|target| self.count_acks(target));
     }
 
     /// Consume the bytes a replica sent on its replication link.
@@ -337,4 +399,24 @@ impl Replication {
             })
             .collect()
     }
+}
+
+/// Clean a replication error before it is reported.
+///
+/// The message reaches `INFO replication` and the log, so control characters
+/// are replaced and the text is capped. Nothing else is changed: the message
+/// has to stay recognisable for the operator.
+fn sanitize_error(message: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let cleaned: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.chars().count() <= MAX_CHARS {
+        return cleaned.to_owned();
+    }
+    let mut out: String = cleaned.chars().take(MAX_CHARS).collect();
+    out.push_str("...");
+    out
 }

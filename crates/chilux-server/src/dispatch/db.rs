@@ -92,14 +92,22 @@ impl Db {
             persistence: OnceLock::new(),
             logging: AtomicBool::new(false),
             replica_read_only: AtomicBool::new(true),
+            min_replicas_to_write: AtomicUsize::new(0),
+            min_replicas_max_lag: AtomicU64::new(10),
             startup_config: std::sync::Mutex::new(None),
             clients: Arc::new(crate::clients::ClientRegistry::new()),
+            waits: Arc::new(crate::wait::WaitRegistry::new()),
         }
     }
 
     /// The registry of open client connections.
     pub fn clients(&self) -> &Arc<crate::clients::ClientRegistry> {
         &self.clients
+    }
+
+    /// The registry of clients that wait for a deferred reply.
+    pub fn waits(&self) -> &Arc<crate::wait::WaitRegistry> {
+        &self.waits
     }
 
     /// Number of shards.
@@ -170,6 +178,65 @@ impl Db {
             && self
                 .replication()
                 .is_some_and(|replication| replication.is_replica())
+    }
+
+    /// Number of good replicas a master needs before it accepts a write.
+    ///
+    /// `0` disables the gate.
+    pub fn min_replicas_to_write(&self) -> usize {
+        self.min_replicas_to_write.load(Ordering::Acquire)
+    }
+
+    /// Change the number of good replicas a master needs before it accepts a write.
+    pub fn set_min_replicas_to_write(&self, count: usize) {
+        self.min_replicas_to_write.store(count, Ordering::Release);
+    }
+
+    /// How long ago a replica may have acknowledged and still count as good.
+    pub fn min_replicas_max_lag(&self) -> u64 {
+        self.min_replicas_max_lag.load(Ordering::Acquire)
+    }
+
+    /// Change how long ago a replica may have acknowledged and still count as good.
+    pub fn set_min_replicas_max_lag(&self, seconds: u64) {
+        self.min_replicas_max_lag.store(seconds, Ordering::Release);
+    }
+
+    /// Whether enough replicas acknowledged recently enough to be trusted.
+    ///
+    /// The gate is disabled while `min-replicas-to-write` is `0`.
+    pub fn enough_good_replicas(&self) -> bool {
+        let min = self.min_replicas_to_write();
+        if min == 0 {
+            return true;
+        }
+        let good = self.replication().map_or(0, |replication| {
+            replication.good_replicas(self.min_replicas_max_lag())
+        });
+        good >= min
+    }
+
+    /// Complete the clients whose wait condition is met.
+    pub fn evaluate_waits(&self) {
+        let Some(replication) = self.replication() else {
+            return;
+        };
+        self.waits()
+            .evaluate(&|target| replication.count_acks(target));
+    }
+
+    /// Answer the clients whose wait expired.
+    ///
+    /// A timeout is not an error: the reply carries the number of replicas that
+    /// acknowledged in time.
+    pub fn expire_waits(&self) {
+        let Some(replication) = self.replication() else {
+            return;
+        };
+        self.waits().expire(
+            &|target| replication.count_acks(target),
+            crate::persist::wall_now_ms_u64(),
+        );
     }
 
     /// Message of the last append-only file failure, when the journal is unhealthy.

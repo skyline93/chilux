@@ -42,6 +42,11 @@ pub struct ConnCtx {
     /// authenticated with the old password.
     pub authenticated: bool,
     pub auth_generation: u64,
+    /// The origin of this connection's writes, used by `WAIT` to learn the
+    /// offset its own write reached in the replication stream.
+    pub origin: Option<Arc<crate::wait::WriteOrigin>>,
+    /// The deferred reply, while the connection waits for a condition.
+    pub blocked: Option<Arc<crate::wait::WaitEntry>>,
 }
 
 impl ConnCtx {
@@ -66,6 +71,8 @@ impl ConnCtx {
             authenticated: false,
             auth_generation: 0,
             last_cmd: Vec::new(),
+            origin: None,
+            blocked: None,
         }
     }
 }
@@ -159,10 +166,17 @@ pub struct Db {
     pub(super) logging: AtomicBool,
     /// Reject writes while this server follows a master.
     pub(super) replica_read_only: AtomicBool,
+    /// Number of good replicas a master needs before it accepts a write; `0`
+    /// disables the gate.
+    pub(super) min_replicas_to_write: AtomicUsize,
+    /// How long ago a replica may have acknowledged and still count as good.
+    pub(super) min_replicas_max_lag: AtomicU64,
     /// The configuration the server was started with, used by `CONFIG REWRITE`.
     pub(super) startup_config: std::sync::Mutex<Option<crate::config::Config>>,
     /// The registry of open client connections.
     pub(super) clients: Arc<crate::clients::ClientRegistry>,
+    /// The clients that wait for a deferred reply.
+    pub(super) waits: Arc<crate::wait::WaitRegistry>,
 }
 
 /// Previous scrape used to derive `instantaneous_*` values.

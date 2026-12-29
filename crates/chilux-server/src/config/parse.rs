@@ -183,6 +183,12 @@ impl Config {
             "--repl-pending-limit" => {
                 self.repl_pending_limit = parse_size(flag, value)?;
             }
+            "--min-replicas-to-write" => {
+                self.min_replicas_to_write = parse_usize(flag, value)?;
+            }
+            "--min-replicas-max-lag" => {
+                self.min_replicas_max_lag = parse_u64(flag, value)?;
+            }
             "--config" => {
                 // The file was already read before the command line was applied.
                 self.config_file = Some(value.to_owned());

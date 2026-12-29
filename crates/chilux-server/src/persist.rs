@@ -21,7 +21,8 @@ mod util;
 pub use aof::{ReplayStats, open_database, replay_aof, write_aof_image};
 pub use format::{FsyncPolicy, MAX_SECTION_LEN, Record, crc32c};
 pub use journal::{
-    Ack, JournalMsg, LogEntry, LogHandle, LogMsg, PersistConfig, PersistStatus, Persistence,
+    Ack, JournalMsg, LogEntry, LogHandle, LogMsg, OriginTag, PersistConfig, PersistStatus,
+    Persistence,
 };
 pub use pump::start;
 pub use snapshot::{
@@ -233,6 +234,7 @@ mod tests {
                     expire_unix_ms: 0,
                 },
                 ack: None,
+                origin: None,
             },
             LogEntry {
                 seg: 0,
@@ -244,12 +246,14 @@ mod tests {
                     expire_unix_ms: 0,
                 },
                 ack: None,
+                origin: None,
             },
             LogEntry {
                 seg: 0,
                 seq: 2,
                 record: Record::Flush,
                 ack: None,
+                origin: None,
             },
             LogEntry {
                 seg: 0,
@@ -260,6 +264,7 @@ mod tests {
                     expire_unix_ms: 0,
                 },
                 ack: None,
+                origin: None,
             },
         ];
         let mut bytes = Vec::new();
