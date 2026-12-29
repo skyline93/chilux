@@ -47,5 +47,5 @@ cat /sys/kernel/mm/transparent_hugepage/enabled
    runner and fails when a benchmark is more than 5 % slower than the baseline.
 
 The baseline and the self-hosted runner are not in place yet; the nightly job
-reports that the gate is skipped and the v0.2 report records the tier A goals
-as unverified. See `docs/bench-reports/v0.2.md`.
+reports that the gate is skipped and the benchmark report records the tier A
+goals as unverified. See `docs/bench-reports/v0.2.md`.
