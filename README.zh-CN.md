@@ -122,6 +122,14 @@ TTL、扫描、服务端自省、持久化与复制。事务、Lua 脚本、Pub/
 
 支持的命令见 [docs/commands.md](docs/commands.md)。
 
+## Python SDK
+
+`sdk/python` 提供第一方 Python 客户端,除标准库外没有任何依赖。`AsyncClient` 执行命令,
+`Client` 是同一命令层之上的同步门面,内置有界连接池、分块流水线与类型化错误映射。需要
+Python 3.11 或更新版本,从源码安装:`pip install ./sdk/python`。
+
+详见 [docs/python-sdk.md](docs/python-sdk.md)。
+
 ## 可观测性
 
 - `INFO [section]` 报告 server、client、memory、stats、keyspace、命令统计与延迟统计。
@@ -134,6 +142,7 @@ TTL、扫描、服务端自省、持久化与复制。事务、Lua 脚本、Pub/
 
 - [配置](docs/configuration.md)
 - [命令参考](docs/commands.md)
+- [Python SDK](docs/python-sdk.md)
 - [可观测性](docs/observability.md)
 - [部署](docs/deployment.md)
 - [基准测试](docs/benchmarking.md)
@@ -148,10 +157,11 @@ TTL、扫描、服务端自省、持久化与复制。事务、Lua 脚本、Pub/
 
 ```bash
 cargo xtask ci        # 格式检查、clippy(-D warnings)与工作区测试
+cargo xtask sdk       # 构建服务端,然后运行 ruff、mypy 与 Python SDK 测试
 ```
 
-CI 在 Linux 与 macOS 上运行同一入口,并包含四种语言的客户端冒烟测试、短时 fuzz 与
-容器构建。见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
+CI 在 Linux 与 macOS 上运行同一入口,并包含 Python SDK 检查、四种语言的客户端冒烟测试、
+短时 fuzz 与容器构建。见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
 
 工作区结构如下:
 

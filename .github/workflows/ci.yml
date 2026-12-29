@@ -69,6 +69,28 @@ jobs:
       - name: Run client smoke tests
         run: tests/clients/run.sh
 
+  sdk:
+    name: python sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-venv
+
+      # Same entry point as local development: builds the server, then runs
+      # ruff, mypy and the SDK test suite against it.
+      - name: Python SDK
+        run: cargo xtask sdk
+
   tcl:
     name: upstream redis tests (tcl subset)
     runs-on: ubuntu-latest

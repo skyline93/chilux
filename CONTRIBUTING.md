@@ -16,11 +16,13 @@ workflow and the rules a change has to satisfy.
 ```bash
 cargo xtask ci       # fmt --check, clippy -D warnings, workspace tests
 cargo xtask fmt      # format in place
+cargo xtask sdk      # build the server, then ruff, mypy and the Python SDK tests
 ```
 
 `cargo xtask ci` is the same entry point GitHub Actions runs; a change is not
-done until it passes locally. Add tests for new behavior, including the failure
-modes you fixed.
+done until it passes locally. A change to `sdk/python` also needs
+`cargo xtask sdk`. Add tests for new behavior, including the failure modes you
+fixed.
 
 ## Style
 

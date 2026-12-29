@@ -132,6 +132,16 @@ are not part of the current scope.
 
 See [docs/commands.md](docs/commands.md) for the supported command reference.
 
+## Python SDK
+
+`sdk/python` holds a first-party Python client with no dependency beyond the standard
+library. `AsyncClient` runs the commands and `Client` is the synchronous facade over the
+same command layer, with a bounded connection pool, chunked pipelining and typed error
+mapping. It needs Python 3.11 or newer and is installed from a checkout with
+`pip install ./sdk/python`.
+
+See [docs/python-sdk.md](docs/python-sdk.md) for details.
+
 ## Observability
 
 - `INFO [section]` reports server, client, memory, stats, keyspace, command statistics and
@@ -146,6 +156,7 @@ See [docs/observability.md](docs/observability.md) for details.
 
 - [Configuration](docs/configuration.md)
 - [Command reference](docs/commands.md)
+- [Python SDK](docs/python-sdk.md)
 - [Observability](docs/observability.md)
 - [Deployment](docs/deployment.md)
 - [Benchmarking](docs/benchmarking.md)
@@ -160,10 +171,11 @@ See [docs/observability.md](docs/observability.md) for details.
 
 ```bash
 cargo xtask ci        # fmt check, clippy with -D warnings, workspace tests
+cargo xtask sdk       # build the server, then ruff, mypy and the Python SDK tests
 ```
 
-CI runs the same entry point on Linux and macOS, plus client smoke tests in four
-languages, short fuzz runs and a container build. See
+CI runs the same entry point on Linux and macOS, plus the Python SDK checks, client smoke
+tests in four languages, short fuzz runs and a container build. See
 [.github/workflows/ci.yml](.github/workflows/ci.yml). Nightly runs add Miri,
 AddressSanitizer/ThreadSanitizer, longer fuzzing, the mixed-load soak test,
 `cargo audit`/`cargo deny` and the benchmark regression check; see

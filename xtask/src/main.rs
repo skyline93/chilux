@@ -8,12 +8,15 @@
 //!   `bench/baseline-<os>-<arch>.tsv`; exit non-zero on a regression above 5%.
 //!   `--update` rewrites the baseline (baselines are machine-specific, so changing
 //!   hardware requires regenerating it).
-//! - `release-check`: verify that the version in `Cargo.toml`, the release tag
-//!   and the changelog agree before a release is published.
+//! - `sdk`        : build the server and run the Python SDK checks (ruff, mypy,
+//!   pytest) in `sdk/python/.venv`.
+//! - `release-check`: verify that the version in `Cargo.toml`, the version of the
+//!   Python SDK, the release tag and the changelog agree before a release is
+//!   published.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
 const REGRESSION_LIMIT: f64 = 0.05;
@@ -26,6 +29,7 @@ fn main() {
         Some("fmt") => cargo(&["fmt", "--all"]),
         Some("bench") => bench(),
         Some("bench-check") => bench_check(rest.iter().any(|a| a == "--update")),
+        Some("sdk") => sdk(),
         Some("release-check") => release_check(rest),
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
@@ -41,15 +45,70 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "usage: cargo xtask <ci|fmt|bench|bench-check [--update]|release-check [--tag vX.Y.Z]>"
+        "usage: cargo xtask <ci|fmt|bench|bench-check [--update]|sdk|release-check [--tag vX.Y.Z]>"
     );
+}
+
+/// Build the server and run the checks of the Python SDK.
+///
+/// The SDK tests drive a real server, so the release binary is built first;
+/// without it the suite would skip every integration test.
+fn sdk() {
+    cargo(&["build", "--release", "-p", "chilux-server"]);
+    let dir = Path::new("sdk/python");
+    // The commands below run inside `dir`, so the interpreter needs an absolute path.
+    let python = std::env::current_dir()
+        .expect("no working directory")
+        .join(venv_python(dir));
+    if !python.exists() {
+        run_in(dir, "python3", &["-m", "venv", ".venv"]);
+    }
+    let python = python.to_string_lossy().into_owned();
+    let python = python.as_str();
+    run_in(
+        dir,
+        python,
+        &["-m", "pip", "install", "--quiet", "-e", ".[dev]"],
+    );
+    run_in(dir, python, &["-m", "ruff", "check", "."]);
+    run_in(dir, python, &["-m", "ruff", "format", "--check", "."]);
+    run_in(dir, python, &["-m", "mypy"]);
+    run_in(dir, python, &["-m", "pytest", "-q"]);
+}
+
+/// The interpreter of the virtual environment of the SDK.
+fn venv_python(dir: &Path) -> PathBuf {
+    let python = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python"
+    };
+    let scripts = if cfg!(windows) { "Scripts" } else { "bin" };
+    dir.join(".venv").join(scripts).join(python)
+}
+
+/// Run a command in `dir` and exit with the same status on failure.
+fn run_in(dir: &Path, program: &str, args: &[&str]) {
+    println!("$ (cd {}) {program} {}", dir.display(), args.join(" "));
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap_or_else(|err| {
+            eprintln!("xtask: cannot run {program}: {err}");
+            exit(1);
+        });
+    if !status.success() {
+        exit(status.code().unwrap_or(1));
+    }
 }
 
 /// Verify that the version, the tag and the changelog agree.
 ///
-/// The workspace version in `Cargo.toml` is the single project version. A
-/// release needs a matching section in `CHANGELOG.md` with at least one entry,
-/// and a tag of the same name.
+/// The workspace version in `Cargo.toml` is the single project version. The
+/// Python SDK ships with it, so its `pyproject.toml` must carry the same
+/// version. A release needs a matching section in `CHANGELOG.md` with at least
+/// one entry, and a tag of the same name.
 fn release_check(args: &[String]) {
     // The tag may be given with `--tag vX.Y.Z` or in the environment.
     let mut tag = std::env::var("CHILUX_RELEASE_TAG").ok();
@@ -84,6 +143,25 @@ fn release_check(args: &[String]) {
         }
     }
 
+    let pyproject = fs::read_to_string("sdk/python/pyproject.toml").unwrap_or_else(|err| {
+        eprintln!("release-check: cannot read sdk/python/pyproject.toml: {err}");
+        exit(1);
+    });
+    match sdk_version_from(&pyproject) {
+        Some(sdk) if sdk == version => {}
+        Some(sdk) => {
+            eprintln!(
+                "release-check: the Python SDK is version `{sdk}`, but the workspace version is `{version}`"
+            );
+            eprintln!("release-check: set the version in sdk/python/pyproject.toml to `{version}`");
+            exit(1);
+        }
+        None => {
+            eprintln!("release-check: cannot read the version from sdk/python/pyproject.toml");
+            exit(1);
+        }
+    }
+
     let changelog = fs::read_to_string("CHANGELOG.md").unwrap_or_else(|err| {
         eprintln!("release-check: cannot read CHANGELOG.md: {err}");
         exit(1);
@@ -109,24 +187,39 @@ fn release_check(args: &[String]) {
     }
     println!("release-check: version {version}, {entries} changelog entr(y/ies)");
     if tag.is_none() {
-        println!("release-check: no tag given; only the version and the changelog were checked");
+        println!("release-check: no tag given; only the versions and the changelog were checked");
     }
 }
 
 /// The workspace version from `Cargo.toml`.
 fn workspace_version() -> Option<String> {
-    let text = fs::read_to_string("Cargo.toml").ok()?;
-    let mut in_package = false;
+    workspace_version_from(&fs::read_to_string("Cargo.toml").ok()?)
+}
+
+fn workspace_version_from(text: &str) -> Option<String> {
+    table_version(text, "[workspace.package]")
+}
+
+/// The version of the Python SDK from `sdk/python/pyproject.toml`.
+fn sdk_version_from(text: &str) -> Option<String> {
+    table_version(text, "[project]")
+}
+
+/// The `version` key of one TOML table, read line by line.
+fn table_version(text: &str, table: &str) -> Option<String> {
+    let mut in_table = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_package = line == "[workspace.package]";
+            in_table = line == table;
             continue;
         }
-        if in_package {
-            if let Some(value) = line.strip_prefix("version") {
-                let value = value.trim_start().strip_prefix('=')?.trim();
-                return Some(value.trim_matches('"').to_owned());
+        if !in_table {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("version") {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                return Some(value.trim().trim_matches('"').to_owned());
             }
         }
     }
@@ -344,4 +437,37 @@ fn read_baseline(path: &PathBuf) -> BTreeMap<String, f64> {
         }
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARGO_TOML: &str = "[workspace]\nmembers = [\"crates/*\", \"xtask\"]\n\n\
+        [workspace.package]\nversion = \"0.2.0\"\nedition = \"2024\"\n\n\
+        [workspace.dependencies]\nversion = \"1.0\"\n";
+
+    const PYPROJECT: &str = "[build-system]\nrequires = [\"setuptools>=77\"]\n\n\
+        [project]\nname = \"chilux\"\nversion = \"0.2.0\"\n\n\
+        [project.optional-dependencies]\ndev = [\"pytest>=8\"]\n";
+
+    #[test]
+    fn reads_the_workspace_version() {
+        assert_eq!(workspace_version_from(CARGO_TOML).as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn reads_the_sdk_version() {
+        assert_eq!(sdk_version_from(PYPROJECT).as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn reads_no_version_outside_its_table() {
+        assert_eq!(
+            workspace_version_from("[package]\nversion = \"9.9.9\"\n"),
+            None
+        );
+        assert_eq!(sdk_version_from("[tool.ruff]\nversion = \"1\"\n"), None);
+        assert_eq!(sdk_version_from("[project]\nname = \"chilux\"\n"), None);
+    }
 }
