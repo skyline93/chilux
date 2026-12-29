@@ -39,6 +39,8 @@ const CONFIG_NAMES: &[&str] = &[
     "max-replicas",
     "repl-max-fullsync",
     "repl-pending-limit",
+    "min-replicas-to-write",
+    "min-replicas-max-lag",
     "threads",
     "backend",
     "config-file",
@@ -89,6 +91,8 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
             ReplicaReadOnly(bool),
             AutoRewritePercentage(u64),
             AutoRewriteMinSize(usize),
+            MinReplicasToWrite(usize),
+            MinReplicasMaxLag(u64),
         }
 
         // Validate every pair first: a rejected command must not leave half of
@@ -166,6 +170,26 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                     return invalid_config(w, "auto-aof-rewrite-min-size", value);
                 };
                 actions.push(Action::AutoRewriteMinSize(size));
+            } else if eq(name, b"min-replicas-to-write") {
+                let Some(value) = parse_int(value) else {
+                    return not_an_integer(w);
+                };
+                if value < 0 {
+                    return invalid_config(
+                        w,
+                        "min-replicas-to-write",
+                        value.to_string().as_bytes(),
+                    );
+                }
+                actions.push(Action::MinReplicasToWrite(value as usize));
+            } else if eq(name, b"min-replicas-max-lag") {
+                let Some(value) = parse_int(value) else {
+                    return not_an_integer(w);
+                };
+                if value < 0 {
+                    return invalid_config(w, "min-replicas-max-lag", value.to_string().as_bytes());
+                }
+                actions.push(Action::MinReplicasMaxLag(value as u64));
             } else if eq(name, b"appendonly")
                 || eq(name, b"appendfsync")
                 || eq(name, b"appendfilename")
@@ -228,6 +252,8 @@ pub(super) fn cmd_config(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &m
                             .store(size as u64, Ordering::Relaxed);
                     }
                 }
+                Action::MinReplicasToWrite(count) => db.set_min_replicas_to_write(count),
+                Action::MinReplicasMaxLag(seconds) => db.set_min_replicas_max_lag(seconds),
             }
         }
         return w.ok();
@@ -354,6 +380,8 @@ pub(super) fn config_value(db: &Db, name: &str) -> Option<String> {
             || "0".to_owned(),
             |replication| replication.limits().pending_limit.to_string(),
         ),
+        "min-replicas-to-write" => db.min_replicas_to_write().to_string(),
+        "min-replicas-max-lag" => db.min_replicas_max_lag().to_string(),
         "threads" => db.threads().to_string(),
         "backend" => db.backend_name().to_owned(),
         "config-file" => db

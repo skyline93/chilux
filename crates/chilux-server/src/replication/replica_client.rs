@@ -274,8 +274,15 @@ fn connect_and_sync(
             .store(start.max(0) as u64, Ordering::Relaxed);
         hub.link_up.store(true, Ordering::Relaxed);
         hub.note_io();
+        // The synchronisation this replica performed is counted here, so the
+        // replica side of `INFO replication` reports its own history.
+        hub.stats.sync_full.fetch_add(1, Ordering::Relaxed);
     } else if line.starts_with("+CONTINUE") {
         hub.link_up.store(true, Ordering::Relaxed);
+        // The master did not repeat its replication id, but the replica still
+        // knows which lineage it belongs to.
+        hub.set_master_replid(&link.replid);
+        hub.stats.sync_partial_ok.fetch_add(1, Ordering::Relaxed);
     } else {
         return Err(io::Error::other(format!("unexpected PSYNC reply: {line}")));
     }

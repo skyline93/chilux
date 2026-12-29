@@ -117,6 +117,9 @@ jobs:
       - name: Replication
         run: tests/persistence/replication.py --quick
 
+      - name: Replication health and write gate
+        run: tests/persistence/replication_health.py
+
       - name: Replication authentication
         run: tests/persistence/replication_auth.py
 

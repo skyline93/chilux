@@ -159,6 +159,11 @@ pub struct Db {
     pub(super) logging: AtomicBool,
     /// Reject writes while this server follows a master.
     pub(super) replica_read_only: AtomicBool,
+    /// Number of good replicas a master needs before it accepts a write; `0`
+    /// disables the gate.
+    pub(super) min_replicas_to_write: AtomicUsize,
+    /// How long ago a replica may have acknowledged and still count as good.
+    pub(super) min_replicas_max_lag: AtomicU64,
     /// The configuration the server was started with, used by `CONFIG REWRITE`.
     pub(super) startup_config: std::sync::Mutex<Option<crate::config::Config>>,
     /// The registry of open client connections.

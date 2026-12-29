@@ -68,6 +68,11 @@ pub struct Config {
     pub repl_max_fullsync: usize,
     /// Maximum number of bytes buffered for a replica that has not finished syncing.
     pub repl_pending_limit: usize,
+    /// Number of good replicas a master needs before it accepts a write; `0`
+    /// disables the gate.
+    pub min_replicas_to_write: usize,
+    /// How long ago a replica may have acknowledged and still count as good.
+    pub min_replicas_max_lag: u64,
     /// Print help and exit.
     pub show_help: bool,
     /// Print the version and exit.
@@ -117,6 +122,8 @@ impl Default for Config {
             max_replicas: 64,
             repl_max_fullsync: 4,
             repl_pending_limit: 0,
+            min_replicas_to_write: 0,
+            min_replicas_max_lag: 10,
             show_help: false,
             show_version: false,
             healthcheck: false,

@@ -15,7 +15,7 @@ passing section names (or `all`, `default`, `everything`) selects sections.
 | `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_overhead` (slot and timing-wheel storage), `used_memory_dataset` (live entries), `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator`. `used_memory_rss` is the current RSS on both Linux and macOS. |
 | `Persistence` | `aof_enabled`, `aof_fsync_policy`, `aof_current_size`, `aof_base_size`, `aof_total_fsyncs`, `aof_last_write_status`, `aof_write_errors`, `aof_rewrite_in_progress`, `aof_rewrites`, `aof_last_rewrite_time_sec`, `aof_last_bgrewrite_status`, `auto_aof_rewrite_percentage`, `auto_aof_rewrite_min_size`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_saves`, `rdb_bgsave_in_progress` |
 | `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `instantaneous_input_kbps`, `instantaneous_output_kbps`, `total_net_input_bytes`, `total_net_output_bytes`, `rejected_connections`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_error_replies`, `total_reads_processed`, `total_writes_processed` |
-| `Replication` | On a master: `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, `repl_backlog_active`, `repl_backlog_size`, `repl_backlog_first_byte_offset`, `repl_backlog_histlen`, `sync_full`, `sync_partial_ok`, `sync_partial_err`, `replication_apply_errors`, `reconnect_attempts`, `master_last_error`, and one `slaveN:ip=...,port=...,state=...,offset=...,lag=...` line per attached replica. On a replica: `role`, `master_host`, `master_port`, `master_link_status`, `master_link_state`, `master_last_io_seconds_ago`, `master_link_down_since_seconds`, `master_sync_in_progress`, `slave_read_only`, `slave_repl_offset`, `master_replid` (the master's id), `master_repl_offset`, `repl_backlog_*`, `master_last_error` |
+| `Replication` | On a master: `role`, `connected_slaves`, `master_replid`, `master_repl_offset`, `repl_backlog_active`, `repl_backlog_size`, `repl_backlog_first_byte_offset`, `repl_backlog_histlen`, `sync_full`, `sync_partial_ok`, `sync_partial_err`, `replication_apply_errors`, `reconnect_attempts`, `last_error`, `min_replicas_to_write`, `min_replicas_max_lag`, and one `slaveN:ip=...,port=...,state=...,offset=...,lag=...,lag_seconds=...,last_ack_ms=...` line per attached replica. On a replica: `role`, `master_host`, `master_port`, `master_link_status`, `master_link_state`, `master_last_io_seconds_ago`, `master_link_down_since_seconds`, `master_sync_in_progress`, `slave_read_only`, `slave_repl_offset`, `master_repl_offset`, `master_replid` (the master's id), `last_error`, `reconnect_attempts_total`, `sync_full_total`, `sync_partial_total` |
 | `CPU` | `used_cpu_sys`, `used_cpu_user` in seconds |
 | `Cluster` | `cluster_enabled:0` |
 | `Keyspace` | `db0:keys=<n>,expires=<n>,avg_ttl=0` (omitted when the database is empty) |
@@ -29,6 +29,30 @@ address, type or age. `COMMAND COUNT` reports the number of implemented commands
 `redis_version` is reported as a compatibility identifier so that tools such as
 `redis_exporter` and client libraries that gate features on version parsing accept chilux.
 The actual chilux version is available as `chilux_version` and in `--version`.
+
+## Replication lag
+
+The lag of a replica is reported in two units, and both are needed to tell a slow
+replica from a broken one:
+
+- **Byte lag** — `master_repl_offset - ack_offset`: the distance between the end of the
+  master's stream and the offset the replica acknowledged. It grows while the master
+  writes faster than the replica applies.
+- **Time lag** — `now - last_ack_ms`: the age of the last acknowledgement. A replica
+  that stops acknowledging keeps a byte lag that no longer moves, so the time lag is
+  what detects it.
+
+A replica that has attached but not acknowledged yet reports the time since it
+attached; the acknowledgement age starts when the replica joins, and every
+acknowledgement resets it.
+
+The `slaveN:` line of `INFO replication` carries both (`lag` in bytes, `lag_seconds` in
+seconds) plus the raw `last_ack_ms` timestamp. The Prometheus endpoint exposes the same
+figures per replica, labelled with the replica's address.
+
+The write gate uses the time lag: `min-replicas-to-write N` rejects writes with
+`-NOREPLICAS Not enough good replicas to write.` while fewer than `N` replicas are
+online and acknowledged within `min-replicas-max-lag` seconds.
 
 ## Slow log
 
@@ -113,10 +137,18 @@ therefore cannot delay the others.
 | `chilux_slowlog_length` | gauge | Slow-log entries |
 | `chilux_replication_connected_replicas` | gauge | Replicas attached to this master |
 | `chilux_replication_link_up` | gauge | Whether the link to the master is up |
+| `chilux_replication_link_state{state}` | gauge | State of the link to the master (`none`, `connecting`, `connecting_sync`, `full_sync`, `online`, `error`); exactly one series is `1` |
 | `chilux_replication_master_offset_bytes` | gauge | Byte offset of the replication stream |
 | `chilux_replication_slave_offset_bytes` | gauge | Byte offset applied from the master |
 | `chilux_replication_max_lag_bytes` | gauge | Largest byte distance between the master and a replica |
+| `chilux_replication_max_lag_seconds` | gauge | Age of the oldest acknowledgement among the attached replicas |
 | `chilux_replication_last_ack_seconds` | gauge | Seconds since the last replica acknowledgement |
+| `chilux_replication_replica_lag_bytes{addr}` | gauge | Byte distance between the master and one replica |
+| `chilux_replication_replica_lag_seconds{addr}` | gauge | Age of the last acknowledgement of one replica |
+| `chilux_replication_replica_ack_offset_bytes{addr}` | gauge | Offset one replica acknowledged |
+| `chilux_replication_good_replicas` | gauge | Replicas that acknowledged recently enough to count as good |
+| `chilux_replication_min_replicas_to_write` | gauge | Good replicas a master needs before it accepts a write |
+| `chilux_replication_min_replicas_max_lag_seconds` | gauge | Age of the last acknowledgement that still counts as good |
 | `chilux_replication_sync_full_total` | counter | Full synchronisations started |
 | `chilux_replication_sync_partial_ok_total` | counter | Partial synchronisations that succeeded |
 | `chilux_replication_sync_partial_err_total` | counter | Partial synchronisations that could not be served |

@@ -116,6 +116,8 @@ fn main() -> ExitCode {
     db.set_requirepass(&requirepass);
     db.set_startup_config(cfg.clone());
     db.set_replica_read_only(cfg.replica_read_only);
+    db.set_min_replicas_to_write(cfg.min_replicas_to_write);
+    db.set_min_replicas_max_lag(cfg.min_replicas_max_lag);
     warn_on_public_bind(&cfg.bind);
 
     let masterauth = match cfg.resolved_masterauth() {

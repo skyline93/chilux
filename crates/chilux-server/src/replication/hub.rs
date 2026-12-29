@@ -132,7 +132,48 @@ impl Replication {
 
     pub(super) fn set_last_error(&self, message: &str) {
         let mut slot = self.last_error.lock().expect("last error lock poisoned");
-        *slot = message.to_owned();
+        *slot = sanitize_error(message);
+    }
+
+    /// Number of replicas that acknowledged the given stream offset.
+    ///
+    /// Only replicas that finished their initial synchronisation count: a
+    /// replica that is still catching up has not applied the stream yet.
+    pub fn count_acks(&self, target: u64) -> usize {
+        self.replicas
+            .lock()
+            .expect("replicas poisoned")
+            .iter()
+            .filter(|replica| {
+                replica.synced && !replica.sink.is_closed() && replica.ack_offset >= target
+            })
+            .count()
+    }
+
+    /// Number of replicas that acknowledged recently enough to be trusted.
+    ///
+    /// A replica counts as good when it is online and acknowledged within
+    /// `max_lag_secs`. A limit of `0` accepts every online replica.
+    pub fn good_replicas(&self, max_lag_secs: u64) -> usize {
+        let now = crate::persist::wall_now_ms_u64();
+        let replicas = self.replicas.lock().expect("replicas poisoned");
+        replicas
+            .iter()
+            .filter(|replica| {
+                if !replica.synced || replica.sink.is_closed() {
+                    return false;
+                }
+                if max_lag_secs == 0 {
+                    return true;
+                }
+                // A replica that has not acknowledged yet is not good: it may
+                // have been attached a moment ago and still be catching up.
+                if replica.last_ack_ms == 0 {
+                    return false;
+                }
+                now.saturating_sub(replica.last_ack_ms) <= max_lag_secs.saturating_mul(1000)
+            })
+            .count()
     }
 
     /// Offset applied from the master.
@@ -337,4 +378,24 @@ impl Replication {
             })
             .collect()
     }
+}
+
+/// Clean a replication error before it is reported.
+///
+/// The message reaches `INFO replication` and the log, so control characters
+/// are replaced and the text is capped. Nothing else is changed: the message
+/// has to stay recognisable for the operator.
+fn sanitize_error(message: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let cleaned: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.chars().count() <= MAX_CHARS {
+        return cleaned.to_owned();
+    }
+    let mut out: String = cleaned.chars().take(MAX_CHARS).collect();
+    out.push_str("...");
+    out
 }

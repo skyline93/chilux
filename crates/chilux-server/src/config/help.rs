@@ -40,6 +40,8 @@ OPTIONS:
   --max-replicas <N>              Maximum number of attached replicas, default 64
   --repl-max-fullsync <N>         Maximum number of concurrent full synchronisations, default 4
   --repl-pending-limit <SIZE>     Bytes buffered for a replica that is still syncing, default the backlog size
+  --min-replicas-to-write <N>      Good replicas a master needs before it accepts a write, default 0 (disabled)
+  --min-replicas-max-lag <SECONDS> Age of the last replica acknowledgement that still counts as good, default 10
   --healthcheck                   Connect to the local port and send PING; used as a container health check
   --config <PATH>                 Read the configuration from a file; command-line flags win
   --unixsocket <PATH>             Also listen on a Unix domain socket

@@ -82,6 +82,8 @@ follows the same order with `--masterauth-file`, `CHILUX_MASTERAUTH` and `--mast
 | `--max-replicas N` | `64` | Maximum number of replicas that may attach. A further `PSYNC` is refused with `-ERR too many replicas`. |
 | `--repl-max-fullsync N` | `4` | Maximum number of full synchronisations running at the same time. A further one is refused rather than started. |
 | `--repl-pending-limit SIZE` | the backlog size | Bytes buffered for a replica that has not finished its initial synchronisation. A replica that exceeds the limit is disconnected so it starts a fresh synchronisation. |
+| `--min-replicas-to-write N` | `0` | Number of good replicas a master needs before it accepts a write. `0` disables the gate; with the gate on, a write is refused with `-NOREPLICAS Not enough good replicas to write.` while fewer than `N` replicas are online and acknowledged recently. `CONFIG SET min-replicas-to-write` changes it at runtime. |
+| `--min-replicas-max-lag SECONDS` | `10` | How long ago a replica may have acknowledged and still count as good. A replica that stops acknowledging drops out of the good set after this many seconds. |
 
 ### Observability
 
@@ -144,7 +146,7 @@ message names the file and the line.
 | `volatile-random` | Keys with a TTL | Random sample |
 | `volatile-ttl` | Keys with a TTL | Earliest expiry |
 
-`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len`, `replica-read-only`, `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
+`maxmemory`, `maxmemory-policy`, `maxclients`, `timeout`, `requirepass`, `slowlog-log-slower-than`, `slowlog-max-len`, `replica-read-only`, `min-replicas-to-write`, `min-replicas-max-lag`, `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size` can be changed at runtime with `CONFIG SET`. Parameters that would require reopening files or buffers (`bind`, `proto-max-bulk-len`, `client-output-buffer-limit`, persistence paths) return an explicit error instead of being accepted without effect.
 
 ## Runtime environment variables
 

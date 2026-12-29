@@ -215,4 +215,75 @@ mod tests {
         assert!(repl.backlog_len() <= 32);
         assert!(repl.backlog_start() > 0, "old bytes must be dropped");
     }
+
+    /// Attach a replica that completed its handshake.
+    fn attach_replica(repl: &Arc<Replication>) -> (u64, Arc<ReplicaSink>) {
+        let sink = test_sink();
+        let id = repl
+            .serve_psync(
+                PsyncRequest {
+                    replid: repl.replid(),
+                    offset: 0,
+                },
+                Arc::clone(&sink),
+                "127.0.0.1:1234",
+                0,
+            )
+            .expect("partial resync");
+        (id, sink)
+    }
+
+    #[test]
+    fn an_online_replica_counts_from_the_offset_it_acknowledged() {
+        let (repl, _db) = test_replication();
+        let (id, _sink) = attach_replica(&repl);
+
+        // The replica has not acknowledged anything yet, so it is behind the
+        // master's current offset.
+        repl.publish(&set_entry(0, b"k", b"v"));
+        assert_eq!(repl.count_acks(0), 1);
+        assert_eq!(repl.count_acks(repl.offset()), 0);
+
+        repl.note_ack(id, repl.offset());
+        assert_eq!(repl.count_acks(repl.offset()), 1);
+        assert_eq!(repl.count_acks(repl.offset() + 1), 0);
+    }
+
+    #[test]
+    fn a_replica_is_good_from_the_moment_it_attaches() {
+        let (repl, _db) = test_replication();
+        let (id, _sink) = attach_replica(&repl);
+
+        // The age of the acknowledgement starts when the replica attaches, so
+        // a replica that has not acknowledged yet still counts as good.
+        assert_eq!(repl.good_replicas(10), 1);
+
+        repl.note_ack(id, repl.offset());
+        assert_eq!(repl.good_replicas(10), 1);
+        // A limit of zero accepts every online replica.
+        assert_eq!(repl.good_replicas(0), 1);
+    }
+
+    #[test]
+    fn a_disconnected_replica_counts_for_nothing() {
+        let (repl, _db) = test_replication();
+        let (id, sink) = attach_replica(&repl);
+        repl.note_ack(id, repl.offset());
+        assert_eq!(repl.good_replicas(10), 1);
+
+        sink.close();
+        assert_eq!(repl.good_replicas(10), 0);
+        assert_eq!(repl.count_acks(0), 0);
+    }
+
+    #[test]
+    fn an_error_message_is_shortened_and_cleaned() {
+        let (repl, _db) = test_replication();
+        repl.set_last_error("boom\r\nsecond line");
+        assert_eq!(repl.last_error(), "boom  second line");
+        repl.set_last_error(&"x".repeat(500));
+        let message = repl.last_error();
+        assert_eq!(message.chars().count(), 203);
+        assert!(message.ends_with("..."));
+    }
 }

@@ -43,6 +43,7 @@ fn s(v: &[u8]) -> String {
 
 mod concurrency;
 mod keys;
+mod replication_gate;
 mod server;
 mod server_config;
 mod strings;

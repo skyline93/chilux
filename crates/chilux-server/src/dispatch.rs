@@ -168,6 +168,12 @@ fn dispatch_inner(
         if db.replica_read_only() && is_write_command(name) {
             return w.error(b"READONLY You can't write against a read only replica.");
         }
+        // A master that lost its replicas refuses writes, so a master that is
+        // cut off from the topology cannot keep accepting writes that no
+        // replica will ever receive.
+        if is_write_command(name) && !db.enough_good_replicas() {
+            return w.error(b"NOREPLICAS Not enough good replicas to write.");
+        }
     }
 
     let mark = w.len();
