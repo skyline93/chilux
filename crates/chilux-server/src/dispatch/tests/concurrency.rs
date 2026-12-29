@@ -5,7 +5,7 @@ fn oom_is_reported_when_budget_is_exhausted() {
     // The budget only accounts for entry bytes (table bucket overhead is covered
     // separately by maxmemory accounting), so trigger it with a value longer than
     // 64 bytes.
-    let (mut db, mut ctx) = (Db::new(64), new_ctx());
+    let (db, mut ctx) = (Db::new(64), new_ctx());
     let value = "x".repeat(100);
     let input = format!(
         "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n{}\r\n",
@@ -13,11 +13,11 @@ fn oom_is_reported_when_budget_is_exhausted() {
         value
     );
     assert_eq!(
-        s(&run(&mut db, &mut ctx, input.as_bytes())),
+        s(&run(&db, &mut ctx, input.as_bytes())),
         "-OOM command not allowed when used memory > 'maxmemory'.\r\n"
     );
     // After the over-limit write fails, the key does not exist
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET k")), "$-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GET k")), "$-1\r\n");
 }
 
 // ── Concurrency correctness of the shared data plane ──────────────────────────────────────

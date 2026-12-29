@@ -37,18 +37,41 @@ impl Db {
     /// during the scan have a sequence at or above `next_seq` and are streamed, which also
     /// corrects any value copied before an in-flight overwrite.
     pub fn snapshot_shard(&self, shard: usize) -> (u64, ShardRecords) {
+        let mut collected = Vec::new();
+        let next_seq = self.snapshot_shard_chunks(shard, usize::MAX, |records| {
+            collected.extend(records);
+        });
+        (next_seq, collected)
+    }
+
+    /// Stream one shard in bounded chunks.
+    ///
+    /// The callback receives at most `chunk` records at a time, so a full
+    /// synchronisation never has to hold a whole shard in memory. The scan is
+    /// restarted when the table grows underneath it; in that case the shard is
+    /// handed over twice, which is harmless because the stream only carries
+    /// absolute effects.
+    ///
+    /// Returns the sequence watermark of the shard.
+    pub fn snapshot_shard_chunks(
+        &self,
+        shard: usize,
+        chunk: usize,
+        mut emit: impl FnMut(ShardRecords),
+    ) -> u64 {
         let Some(seg) = self.segs.get(shard) else {
-            return (0, Vec::new());
+            return 0;
         };
         let now = self.now_ms();
         let wall_now = crate::persist::wall_now_ms_u64();
+        let chunk = chunk.max(1);
 
         // Read a few slots per lock instead of holding the shard for the whole copy.
         // Scanning downward is safe against linear-probing with backward-shift deletion:
         // deleted entries move toward lower indices, which are scanned later; insertion
         // does not move existing entries. A table growth changes `slot_count`, which is
-        // detected per batch and restarts the shard. A key inserted during the scan may or
-        // may not be captured, but its mutation has a sequence at or above `next_seq` and
+        // detected per batch and restarts the shard. A key inserted during the scan may
+        // or may not be captured, but its mutation has a sequence at or above `next_seq` and
         // is streamed to replicas; snapshots are deliberately shard-fuzzy, not a global
         // point in time.
         for _ in 0..16 {
@@ -57,9 +80,9 @@ impl Db {
                 (guard.table.slot_count(), guard.next_seq, guard.table.len())
             };
             if slots == 0 {
-                return (next_seq, Vec::new());
+                return next_seq;
             }
-            let mut records = Vec::with_capacity(len);
+            let mut batch: ShardRecords = Vec::with_capacity(chunk.min(len.max(1)));
             let mut retry = false;
             let mut end = slots;
             while end > 0 {
@@ -77,27 +100,42 @@ impl Db {
                         continue;
                     }
                     let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
-                    records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+                    batch.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+                    if batch.len() >= chunk {
+                        emit(std::mem::take(&mut batch));
+                        batch = Vec::with_capacity(chunk);
+                    }
                 }
                 end = start;
             }
-            if !retry {
-                return (next_seq, records);
+            if retry {
+                continue;
             }
+            if !batch.is_empty() {
+                emit(batch);
+            }
+            return next_seq;
         }
 
         // The table kept growing; take one lock and finish with a stable snapshot.
         let guard = seg.read();
         let next_seq = guard.next_seq;
-        let mut records = Vec::with_capacity(guard.table.len());
+        let mut batch: ShardRecords = Vec::with_capacity(chunk);
         for entry in guard.table.iter() {
             if entry.is_expired(now) {
                 continue;
             }
             let expire = expire_to_unix_at(wall_now, now, entry.expire_ms());
-            records.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+            batch.push((entry.key().to_vec(), entry.value().to_vec(), expire));
+            if batch.len() >= chunk {
+                emit(std::mem::take(&mut batch));
+                batch = Vec::with_capacity(chunk);
+            }
         }
-        (next_seq, records)
+        if !batch.is_empty() {
+            emit(batch);
+        }
+        next_seq
     }
 
     /// Replay one absolute write, ignoring `maxmemory` (Redis also loads over the limit).
@@ -201,5 +239,92 @@ impl Db {
         });
         drop(seg);
         wait_ack(ack);
+    }
+
+    /// Replace the live data set with `records`.
+    ///
+    /// Every segment write lock is taken in index order, so a reader sees either the old
+    /// data set or the new one and never a mixture. The records were staged outside the
+    /// lock, so the old data set stays readable for the whole synchronisation.
+    ///
+    /// The journal records a flush marker before the new keys, so a replay after a crash
+    /// reproduces the same data set.
+    pub fn install_records(&self, records: Vec<StagedRecord>) {
+        let now = self.now_ms();
+        let wall_now = crate::persist::wall_now_ms_u64();
+        let nsegs = self.segs.len();
+
+        // Group the records by segment first: the write locks are held once, not once
+        // per key.
+        let mut per_segment: Vec<Vec<StagedRecord>> = (0..nsegs).map(|_| Vec::new()).collect();
+        for (key, value, expire) in records {
+            let hash = self.hash(&key);
+            let index = (hash as usize) % nsegs;
+            per_segment[index].push((key, value, expire));
+        }
+
+        let mut guards: Vec<_> = self.segs.iter().map(|seg| seg.write()).collect();
+
+        // The flush marker has to reach the journal before the new keys, so a replay
+        // starts from an empty data set.
+        let flush_handle = guards.first().and_then(|guard| guard.log.clone());
+        if let Some(handle) = flush_handle.as_ref() {
+            let _ = handle.tx.send(LogMsg::Flush { ack: None });
+        }
+        for guard in guards.iter_mut() {
+            guard.clear();
+        }
+
+        // One acknowledgement channel for the whole batch: a full synchronisation must
+        // not allocate a channel per key.
+        let durable = guards
+            .first()
+            .and_then(|guard| guard.log.as_ref())
+            .is_some_and(|handle| handle.durable);
+        let (ack_tx, ack_rx) = if durable {
+            let (tx, rx) = crossbeam_channel::unbounded::<Ack>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let mut expected = 0u64;
+
+        for (index, guard) in guards.iter_mut().enumerate() {
+            for (key, value, expire_unix_ms) in per_segment[index].drain(..) {
+                if expire_unix_ms != 0 && expire_unix_ms <= wall_now {
+                    // The key is already gone at the master's clock; do not resurrect it.
+                    continue;
+                }
+                let expire = if expire_unix_ms == 0 {
+                    0
+                } else {
+                    self.expire_at_unix_ms(expire_unix_ms as i64)
+                };
+                let hash = self.hash(&key);
+                let mut entry = Entry::new(hash, &key, &value, expire);
+                entry.set_lru((now / 1000) as u32);
+                drop(guard.insert_force(entry, &key, expire));
+                guard.log_shared(
+                    Record::Set {
+                        key: key.clone(),
+                        value: value.clone(),
+                        expire_unix_ms,
+                    },
+                    ack_tx.clone(),
+                );
+                expected += 1;
+            }
+        }
+        drop(guards);
+
+        // Under `appendfsync always` the reply must not leave before the records are
+        // on disk.
+        if let Some(rx) = ack_rx {
+            for _ in 0..expected {
+                if rx.recv().is_err() {
+                    break;
+                }
+            }
+        }
     }
 }

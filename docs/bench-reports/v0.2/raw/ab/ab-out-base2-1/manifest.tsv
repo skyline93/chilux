@@ -1,0 +1,5 @@
+id	tool	server	test	data_size	pipeline	connections	seconds	client_cpu_pct	client_thread_cpu_pct	raw
+ab-get-32-p16	memtier	chilux	get	32	16	64	10	689.3	43.1	/tmp/ab-out-base2-1/ab-get-32-p16/raw.txt
+ab-set-32-p16	memtier	chilux	set	32	16	64	10	705.5	44.1	/tmp/ab-out-base2-1/ab-set-32-p16/raw.txt
+ab-get-1k-p16	memtier	chilux	get	1024	16	64	10	699.0	43.7	/tmp/ab-out-base2-1/ab-get-1k-p16/raw.txt
+ab-set-1k-p16	memtier	chilux	set	1024	16	64	10	611.5	38.2	/tmp/ab-out-base2-1/ab-set-1k-p16/raw.txt

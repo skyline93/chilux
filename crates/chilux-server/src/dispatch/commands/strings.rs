@@ -7,7 +7,7 @@ pub(crate) fn cmd_get(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, hash: u64)
         return arity(w, "get");
     }
     let key = cmd.get(1).expect("arity checked");
-    match db.get_hashed(hash, key) {
+    match db.get_prefetched(hash, key) {
         Some(v) => w.bulk(v.value()),
         None => w.null(),
     }

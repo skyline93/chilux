@@ -73,7 +73,7 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
          atomicvar_api:atomic-builtin\r\nprocess_id:{}\r\nprocess_supervised:no\r\n\
          run_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\n\
          uptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nlru_clock:{}\r\n\
-         executable:{}\r\nconfig_file:\r\nio_threads_active:{}\r\n",
+         executable:{}\r\nconfig_file:{}\r\nio_threads_active:{}\r\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -87,6 +87,9 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
         uptime / 86_400,
         lru_clock,
         executable,
+        db.config_file()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
         u8::from(db.threads() > 1),
     );
 
@@ -136,21 +139,30 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
              rdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\n\
              rdb_last_bgsave_status:{}\r\nrdb_last_bgsave_time_sec:{}\r\n\
              rdb_current_bgsave_time_sec:-1\r\nrdb_saves:{}\r\n\
-             aof_enabled:{}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n\
-             aof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n\
-             aof_last_bgrewrite_status:ok\r\naof_last_write_status:{}\r\n\
-             aof_rewrites:0\r\naof_fsync_policy:{}\r\naof_current_size:{}\r\n\
-             aof_total_fsyncs:{}\r\n",
+             aof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_rewrite_scheduled:0\r\n\
+             aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:-1\r\n\
+             aof_last_bgrewrite_status:{}\r\naof_last_write_status:{}\r\n\
+             aof_rewrites:{}\r\naof_fsync_policy:{}\r\naof_current_size:{}\r\n\
+             aof_base_size:{}\r\naof_total_fsyncs:{}\r\naof_write_errors:{}\r\n\
+             auto_aof_rewrite_percentage:{}\r\nauto_aof_rewrite_min_size:{}\r\n",
             u8::from(status.bgsave_in_progress.load(Ordering::Relaxed)),
             status.last_save_unix.load(Ordering::Relaxed),
             ok(status.last_save_ok.load(Ordering::Relaxed)),
             status.last_save_ms.load(Ordering::Relaxed) / 1000,
             status.saves.load(Ordering::Relaxed),
             u8::from(status.aof_enabled.load(Ordering::Relaxed)),
+            u8::from(status.aof_rewrite_in_progress.load(Ordering::Relaxed)),
+            status.last_aof_rewrite_ms.load(Ordering::Relaxed) / 1000,
+            ok(status.aof_rewrite_ok.load(Ordering::Relaxed)),
             ok(status.aof_ok.load(Ordering::Relaxed)),
+            status.aof_rewrites.load(Ordering::Relaxed),
             crate::persist::FsyncPolicy::from_u8(status.aof_policy.load(Ordering::Relaxed)),
-            status.aof_bytes.load(Ordering::Relaxed),
+            p.aof_current_size(),
+            status.aof_base_size.load(Ordering::Relaxed),
             status.aof_fsyncs.load(Ordering::Relaxed),
+            status.aof_write_errors.load(Ordering::Relaxed),
+            p.auto_rewrite_percentage.load(Ordering::Relaxed),
+            p.auto_rewrite_min_size.load(Ordering::Relaxed),
         )
     } else {
         "loading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:0\r\n\
@@ -158,15 +170,29 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
          rdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\n\
          aof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n\
          aof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n\
-         aof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\naof_rewrites:0\r\n"
+         aof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\naof_rewrites:0\r\n\
+         aof_fsync_policy:everysec\r\naof_current_size:0\r\naof_base_size:0\r\n\
+         aof_total_fsyncs:0\r\naof_write_errors:0\r\n\
+         auto_aof_rewrite_percentage:100\r\nauto_aof_rewrite_min_size:67108864\r\n"
             .to_owned()
     };
 
+    let (sync_full, sync_partial_ok, sync_partial_err) = db
+        .replication()
+        .map(|repl| {
+            (
+                repl.stats.sync_full.load(Ordering::Relaxed),
+                repl.stats.sync_partial_ok.load(Ordering::Relaxed),
+                repl.stats.sync_partial_err.load(Ordering::Relaxed),
+            )
+        })
+        .unwrap_or((0, 0, 0));
     let stats_body = format!(
         "total_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
          instantaneous_ops_per_sec:{}\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
          instantaneous_input_kbps:{:.2}\r\ninstantaneous_output_kbps:{:.2}\r\n\
-         rejected_connections:{}\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\n\
+         rejected_connections:{}\r\nsync_full:{sync_full}\r\nsync_partial_ok:{sync_partial_ok}\r\n\
+         sync_partial_err:{sync_partial_err}\r\n\
          expired_keys:{}\r\nexpired_stale_perc:0.00\r\nexpire_cycle_cpu_milliseconds:0\r\n\
          evicted_keys:{}\r\nevicted_clients:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\n\
          pubsub_channels:0\r\npubsub_patterns:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
@@ -190,34 +216,71 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
     );
 
     let replication = if let Some(repl) = db.replication() {
+        let backlog_size = repl.backlog_size();
+        let backlog_active = if repl.backlog_len() > 0 { 1 } else { 0 };
+        let sync_in_progress =
+            u8::from(repl.link_state() == crate::replication::LinkState::FullSync);
+        let last_error = repl.last_error();
+        let error_line = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("master_last_error:{last_error}\r\n")
+        };
         if let Some((host, port)) = repl.master() {
             format!(
                 "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\n\
-                 master_link_status:{}\r\nmaster_last_io_seconds_ago:-1\r\n\
-                 master_sync_in_progress:0\r\nslave_read_only:0\r\n\
+                 master_link_status:{}\r\nmaster_last_io_seconds_ago:{}\r\n\
+                 master_sync_in_progress:{sync_in_progress}\r\n\
+                 master_link_down_since_seconds:{}\r\nslave_read_only:{}\r\n\
                  slave_repl_offset:{}\r\nconnected_slaves:0\r\n\
                  master_replid:{}\r\nmaster_repl_offset:{}\r\n\
-                 repl_backlog_active:1\r\nrepl_backlog_size:1048576\r\n\
-                 repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n",
+                 repl_backlog_active:{backlog_active}\r\nrepl_backlog_size:{backlog_size}\r\n\
+                 repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n{error_line}\
+                 master_link_state:{}\r\n",
                 if repl.link_up() { "up" } else { "down" },
+                repl.last_io_seconds_ago(),
+                repl.link_down_since_seconds(),
+                u8::from(db.replica_read_only()),
                 repl.slave_offset(),
-                repl.replid(),
+                repl.master_replid(),
                 repl.offset(),
                 repl.backlog_start(),
                 repl.backlog_len(),
+                repl.link_state().as_str(),
             )
         } else {
+            let replicas = repl.replica_info();
+            let mut replica_lines = String::new();
+            for (index, replica) in replicas.iter().enumerate() {
+                let lag = repl.offset().saturating_sub(replica.ack_offset);
+                replica_lines.push_str(&format!(
+                    "slave{}:ip={},port={},state={},offset={},lag={}\r\n",
+                    index,
+                    replica.addr,
+                    replica.port,
+                    replica.state.as_str(),
+                    replica.ack_offset,
+                    lag,
+                ));
+            }
             format!(
                 "role:master\r\nconnected_slaves:{}\r\nmaster_failover_state:no-failover\r\n\
                  master_replid:{}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n\
-                 master_repl_offset:{}\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:1\r\n\
-                 repl_backlog_size:1048576\r\nrepl_backlog_first_byte_offset:{}\r\n\
-                 repl_backlog_histlen:{}\r\n",
+                 master_repl_offset:{}\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:{backlog_active}\r\n\
+                 repl_backlog_size:{backlog_size}\r\nrepl_backlog_first_byte_offset:{}\r\n\
+                 repl_backlog_histlen:{}\r\n{error_line}\
+                 sync_full:{}\r\nsync_partial_ok:{}\r\nsync_partial_err:{}\r\n\
+                 replication_apply_errors:{}\r\nreconnect_attempts:{}\r\n{replica_lines}",
                 repl.connected_replicas(),
                 repl.replid(),
                 repl.offset(),
                 repl.backlog_start(),
                 repl.backlog_len(),
+                repl.stats.sync_full.load(Ordering::Relaxed),
+                repl.stats.sync_partial_ok.load(Ordering::Relaxed),
+                repl.stats.sync_partial_err.load(Ordering::Relaxed),
+                repl.stats.apply_errors.load(Ordering::Relaxed),
+                repl.stats.reconnects.load(Ordering::Relaxed),
             )
         }
     } else {
@@ -225,7 +288,7 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
          master_replid:0000000000000000000000000000000000000000\r\n\
          master_replid2:0000000000000000000000000000000000000000\r\n\
          master_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\n\
-         repl_backlog_size:1048576\r\nrepl_backlog_first_byte_offset:0\r\n\
+         repl_backlog_size:0\r\nrepl_backlog_first_byte_offset:0\r\n\
          repl_backlog_histlen:0\r\n"
             .to_owned()
     };

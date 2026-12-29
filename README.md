@@ -9,10 +9,12 @@ low tail latency, multi-core throughput and compact per-key memory usage.
 
 ## Project status
 
-v0.1.0 was the first release. The current tree covers the string data type, expiry,
-eviction, observability, packaging, snapshots, an append-only journal and master-replica
-replication (the last three are not in the 0.1.0 tag). Transactions, Pub/Sub, Lua
-scripting, cluster mode and non-string data types are not implemented yet.
+v0.2.0 is the current release. It covers the string data type, expiry, eviction,
+observability, packaging, staged snapshots, an append-only journal with background
+rewrite, master-replica replication with authentication and read-only replicas, a
+configuration file and a Unix domain socket. Transactions, Pub/Sub, Lua scripting,
+cluster mode, non-string data types and automatic failover (`WAIT`, sentinel) are not
+implemented yet.
 
 ## Requirements
 
@@ -26,13 +28,19 @@ scripting, cluster mode and non-string data types are not implemented yet.
   `MGET`/`MSET`, key management, `SCAN`, TTL and expiration, `maxmemory` eviction policies.
 - **Shared-memory, multi-threaded design**: a single copy of the data lives in segmented,
   sharded tables; each connection is pinned to a worker thread with its own event loop.
-- **Pluggable event loop backends**: `io_uring` and `epoll` on Linux, `kqueue` on macOS.
+- **Pluggable event loop backends**: selected with `--backend mio|io_uring`; `mio` uses
+  `epoll` on Linux and `kqueue` on macOS.
 - **Allocator selection**: mimalloc (default) or jemalloc at build time.
-- **Observability**: Redis-style `INFO` sections, `SLOWLOG`, and a Prometheus `/metrics`
-  endpoint.
-- **Persistence**: shard-by-shard snapshots (`SAVE`, `BGSAVE`) and an append-only journal
-  with `appendfsync always|everysec|no` and crash recovery.
-- **Replication**: full and partial synchronisation, `REPLICAOF`, and manual promotion.
+- **Observability**: Redis-style `INFO` sections, `SLOWLOG`, `CLIENT LIST`/`CLIENT KILL`,
+  and a Prometheus `/metrics` endpoint.
+- **Persistence**: shard-by-shard snapshots (`SAVE`, `BGSAVE`, format version 2) and an
+  append-only journal with `appendfsync always|everysec|no`, crash recovery and
+  `BGREWRITEAOF` with automatic rewrite thresholds.
+- **Replication**: full and partial synchronisation, `REPLICAOF`, read-only replicas,
+  master authentication with `masterauth`, `REPLCONF ACK` lag reporting, and manual
+  promotion.
+- **Configuration file and Unix socket**: `--config` / `CONFIG REWRITE` in the Redis
+  layout, and `--unixsocket` for local-only deployments.
 - **Static binary**: builds as a self-contained Linux binary with musl for containers and
   minimal hosts.
 
@@ -70,12 +78,15 @@ reproducibility requirements.
 ## Configuration
 
 chilux is configured through command-line flags. Both `--flag value` and `--flag=value` are
-accepted.
+accepted. `--config PATH` reads the same settings from a file in the Redis layout
+(`keyword value` per line); a flag given on the command line overrides the file.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--bind ADDR` | `127.0.0.1` | Listen address |
-| `--port PORT` | `6379` | Listen port |
+| `--port PORT` | `6379` | Listen port; `0` disables the TCP listener |
+| `--unixsocket PATH` | none | Also listen on a Unix domain socket |
+| `--unixsocketperm MODE` | `700` | Permission of the Unix socket, octal; `0` uses the umask |
 | `--threads N` | available parallelism | Worker thread count; `1` uses a single lock-free loop |
 | `--backend mio\|io_uring` | `io_uring` on Linux, `mio` elsewhere | Event-loop backend |
 | `--maxmemory SIZE` | `0` (unlimited) | Global memory budget (entries, slot arrays and timing wheel), e.g. `256mb`, `2gb` |
@@ -86,15 +97,27 @@ accepted.
 | `--proto-max-bulk-len SIZE` | `512mb` | Largest accepted bulk string (1mb–512mb) |
 | `--requirepass PASSWORD` | none | Require `AUTH default PASSWORD` (prefer `--requirepass-file` or `CHILUX_REQUIREPASS`) |
 | `--requirepass-file PATH` | none | Read the password from a file |
+| `--masterauth PASSWORD` | none | Password used to authenticate against the master (prefer `--masterauth-file` or `CHILUX_MASTERAUTH`) |
+| `--masterauth-file PATH` | none | Read the master password from a file |
 | `--enable-debug-command` | off | Allow blocking `DEBUG` subcommands such as `DEBUG SLEEP` |
 | `--slowlog-log-slower-than US` | `10000` | Slow-log threshold in microseconds; negative disables |
 | `--slowlog-max-len N` | `128` | Maximum slow-log entries |
 | `--metrics-bind ADDR` | `127.0.0.1` | Address for the Prometheus endpoint |
 | `--metrics-port PORT` | `0` (disabled) | Port for the Prometheus endpoint |
 | `--dir PATH` | `.` | Directory for snapshots and the journal |
+| `--dbfilename NAME` | `dump.chlx` | Snapshot file name inside `--dir` |
 | `--appendonly yes\|no` | `no` | Enable the append-only journal |
+| `--appendfilename NAME` | `appendonly.aof` | Journal file name inside `--dir` |
 | `--appendfsync POLICY` | `everysec` | `always`, `everysec` or `no` |
 | `--replicaof HOST PORT` | none | Follow a master at startup |
+| `--replica-read-only yes\|no` | `yes` | Reject writes while following a master |
+| `--repl-backlog-size SIZE` | `16mb` | Bytes retained in the replication backlog |
+| `--repl-timeout SECONDS` | `60` | Seconds without master traffic before the link is re-established |
+| `--max-replicas N` | `64` | Maximum number of attached replicas |
+| `--repl-max-fullsync N` | `4` | Maximum number of concurrent full synchronisations |
+| `--repl-pending-limit SIZE` | the backlog size | Bytes buffered for a replica that is still synchronising |
+| `--config PATH` | none | Read the settings from a configuration file; command-line flags win |
+| `--healthcheck` | off | Probe the local listener and exit; used as the container health check |
 
 Run `chilux --help` for the complete list. See
 [docs/configuration.md](docs/configuration.md) for details.
@@ -125,6 +148,9 @@ See [docs/observability.md](docs/observability.md) for details.
 - [Observability](docs/observability.md)
 - [Deployment](docs/deployment.md)
 - [Benchmarking](docs/benchmarking.md)
+- [Compatibility](docs/compatibility.md)
+- [Benchmark environment](docs/bench-env.md)
+- [v0.2 benchmark report](docs/bench-reports/v0.2.md)
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)

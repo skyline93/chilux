@@ -5,8 +5,6 @@
 //! dispatch in order, and append replies to the connection's write buffer. Nothing here
 //! touches a socket; each backend advances its own buffers.
 
-use std::time::Instant;
-
 use chilux_proto::{Command, Writer, parse_command};
 
 use crate::dispatch::{ConnCtx, Db, dispatch};
@@ -62,9 +60,14 @@ pub fn process_buffer(
         while n < PREFETCH_BATCH {
             match parse_command(buf, off) {
                 Ok(Some((cmd, used))) => {
-                    let hot = cmd.len() >= 2;
+                    // GET takes a single read guard for its prefetch and lookup, so
+                    // the batch prefetch passes skip it.
+                    let single_lock_get = cmd.len() == 2 && cmd.name().eq_ignore_ascii_case(b"get");
+                    let hot = cmd.len() >= 2 && !single_lock_get;
                     let hash = if hot {
                         db.prefetch(cmd.get(1).expect("len >= 2"))
+                    } else if cmd.len() >= 2 {
+                        db.hash(cmd.get(1).expect("len >= 2"))
                     } else {
                         0
                     };
@@ -96,17 +99,18 @@ pub fn process_buffer(
         // The slow-log clock is read once before the batch and once after each
         // command: each interval then measures one command plus the loop's own
         // overhead (nanoseconds against a microsecond threshold), halving the
-        // clock reads compared with timing both ends of every command.
+        // clock reads compared with timing both ends of every command. The
+        // clock is a calibrated cycle counter, so the read stays cheap.
         let mut executed = 0u64;
-        let mut last_tick = (slow_threshold_us >= 0).then(Instant::now);
+        let mut last_tick = (slow_threshold_us >= 0).then(chilux_time::now_ns);
         for slot in &mut batch[..n] {
             let Some(item) = slot.take() else { break };
             let mut w = Writer::new(&mut *wbuf, version);
             dispatch(db, &item.cmd, &mut w, ctx, item.hash);
             executed += 1;
             if let Some(prev) = last_tick.as_mut() {
-                let now = Instant::now();
-                let elapsed_us = now.duration_since(*prev).as_micros() as u64;
+                let now = chilux_time::now_ns();
+                let elapsed_us = now.saturating_sub(*prev) / 1_000;
                 *prev = now;
                 if elapsed_us as i64 >= slow_threshold_us {
                     db.record_slow(elapsed_us, &item.cmd, ctx);

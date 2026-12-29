@@ -13,7 +13,7 @@ use chilux_net::Backend;
 use chilux_server::config::Config;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use chilux_server::uring_server;
-use chilux_server::{config, dispatch, evloop, metrics, persist, server, shared};
+use chilux_server::{config, dispatch, evloop, metrics, persist, replication, server, shared};
 
 #[cfg(all(feature = "mimalloc-alloc", feature = "jemalloc-alloc"))]
 compile_error!("choose at most one global allocator: mimalloc-alloc / jemalloc-alloc");
@@ -62,7 +62,15 @@ fn main() -> ExitCode {
             .and_then(|value| value.parse().ok())
             .unwrap_or(cfg.port);
         let bind = std::env::var("CHILUX_HEALTHCHECK_BIND").unwrap_or_else(|_| cfg.bind.clone());
-        return if chilux_server::health::run(&bind, port) {
+        // A server that listens on a Unix socket only is probed through that socket.
+        let unix = std::env::var("CHILUX_HEALTHCHECK_UNIX").ok().or_else(|| {
+            if port == 0 && !cfg.unixsocket.is_empty() {
+                Some(cfg.unixsocket.clone())
+            } else {
+                None
+            }
+        });
+        return if chilux_server::health::run_with_unix(&bind, port, unix.as_deref()) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -106,7 +114,27 @@ fn main() -> ExitCode {
         }
     };
     db.set_requirepass(&requirepass);
+    db.set_startup_config(cfg.clone());
+    db.set_replica_read_only(cfg.replica_read_only);
     warn_on_public_bind(&cfg.bind);
+
+    let masterauth = match cfg.resolved_masterauth() {
+        Ok(password) => password,
+        Err(err) => {
+            eprintln!("chilux: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(replication) = db.replication() {
+        replication.set_masterauth(masterauth);
+        replication.set_limits(replication::ReplicationLimits {
+            backlog_size: cfg.repl_backlog_size,
+            pending_limit: cfg.effective_repl_pending_limit(),
+            max_replicas: cfg.max_replicas,
+            max_fullsync: cfg.repl_max_fullsync,
+            timeout_secs: cfg.repl_timeout_secs,
+        });
+    }
 
     if let Some((host, port)) = &cfg.replicaof {
         match db.replication().map(|repl| repl.replicaof(host, *port)) {
@@ -119,7 +147,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if nthreads <= 1 {
+    let outcome = if nthreads <= 1 {
         run_single(&cfg, backend, db)
     } else {
         match shared::run(&cfg, backend, db) {
@@ -129,7 +157,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+    };
+    // The socket file would make the next start believe another server is still
+    // running, so it is removed on a clean shutdown.
+    if !cfg.unixsocket.is_empty() {
+        chilux_server::stream::unlink_unix(std::path::Path::new(&cfg.unixsocket));
     }
+    outcome
 }
 
 /// A non-loopback bind exposes the data plane to the network; make the choice

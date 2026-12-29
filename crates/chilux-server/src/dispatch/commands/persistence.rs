@@ -78,6 +78,47 @@ pub(crate) fn cmd_bgsave(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
     w.simple(b"Background saving started");
 }
 
+pub(crate) fn cmd_bgrewriteaof(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>) {
+    if cmd.len() != 1 {
+        return arity(w, "bgrewriteaof");
+    }
+    let Some(persistence) = db.persistence().cloned() else {
+        return w.error(b"ERR persistence is not configured");
+    };
+    if !persistence.aof_enabled() {
+        return w.error(b"ERR the append-only journal is not enabled");
+    }
+    if persistence
+        .status
+        .aof_rewrite_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return w.error(b"ERR Background append only file rewriting already in progress");
+    }
+    // The rewrite runs in its own thread; the reply says it started. The
+    // in-progress flag is claimed here, before the reply, so an immediate
+    // INFO from the client already sees the rewrite as running.
+    let worker = std::sync::Arc::clone(&persistence);
+    let spawned = std::thread::Builder::new()
+        .name("chilux-aof-rewrite".into())
+        .spawn(move || {
+            if let Err(err) = worker.run_claimed_rewrite() {
+                eprintln!("chilux: append-only rewrite failed: {err}");
+            }
+        });
+    match spawned {
+        Ok(_) => w.simple(b"Background append only file rewriting started"),
+        Err(_) => {
+            persistence
+                .status
+                .aof_rewrite_in_progress
+                .store(false, Ordering::Release);
+            w.error(b"ERR cannot start the append-only rewrite")
+        }
+    }
+}
+
 pub(crate) fn record_save(status: &crate::persist::PersistStatus, duration_ms: u64, ok: bool) {
     status.last_save_ok.store(ok, Ordering::Relaxed);
     status.last_save_ms.store(duration_ms, Ordering::Relaxed);
@@ -139,11 +180,19 @@ pub(crate) fn cmd_psync(db: &Db, cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mu
     ctx.psync = Some(PsyncRequest { replid, offset });
 }
 
-pub(crate) fn cmd_replconf(cmd: &Command<'_>, w: &mut Writer<'_>) {
+pub(crate) fn cmd_replconf(cmd: &Command<'_>, w: &mut Writer<'_>, ctx: &mut ConnCtx) {
     if cmd.len() < 3 {
         return arity(w, "replconf");
     }
-    // Replicas send `REPLCONF listening-port` / `capa` before PSYNC, and `ACK` for the
-    // offsets this implementation does not require. Accept all of them.
+    // Replicas send `REPLCONF listening-port` / `capa` before PSYNC and `ACK` on the
+    // replication link afterwards. The announced port is reported in
+    // `INFO replication`; the acknowledgement is handled by the link itself.
+    if eq(cmd.get(1).expect("arity checked"), b"listening-port") {
+        if let Some(port) =
+            parse_int(cmd.get(2).expect("arity checked")).and_then(|port| u16::try_from(port).ok())
+        {
+            ctx.listening_port = port;
+        }
+    }
     w.ok();
 }

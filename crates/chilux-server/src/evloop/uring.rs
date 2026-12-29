@@ -347,28 +347,35 @@ fn probe_recv_multi(ring: &mut IoUring) -> Result<(), String> {
 }
 
 /// Really accept one connection to verify multishot accept's flags.
+///
+/// The probe listens on an abstract-namespace Unix socket rather than a temporary TCP
+/// listener: a TCP listener would take an ephemeral port from the same range callers use
+/// to choose the server's port, and a client's readiness probe could reach the temporary
+/// listener instead of the server (the probe closes accepted connections immediately).
 fn probe_accept_multi(ring: &mut IoUring) -> Result<(), String> {
-    use std::net::{TcpListener, TcpStream};
+    use std::os::linux::net::SocketAddrExt;
     use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 
     const ACCEPT_UD: u64 = 3;
     const CANCEL_UD: u64 = 4;
 
-    let listener = TcpListener::bind(("127.0.0.1", 0))
+    let name = format!("chilux-accept-probe-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(name.as_bytes())
+        .map_err(|err| format!("probe address failed: {err}"))?;
+    let listener = UnixListener::bind_addr(&addr)
         .map_err(|err| format!("probe listener bind failed: {err}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("probe listener set_nonblocking failed: {err}"))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|err| format!("probe listener local_addr failed: {err}"))?;
 
     let entry = opcode::AcceptMulti::new(types::Fd(listener.as_raw_fd()))
         .build()
         .user_data(ACCEPT_UD);
     submit(ring, &entry)?;
 
-    let client = TcpStream::connect(addr).map_err(|err| format!("probe connect failed: {err}"))?;
+    let client =
+        UnixStream::connect_addr(&addr).map_err(|err| format!("probe connect failed: {err}"))?;
     // A leftover completion from cancelling the multishot recv may still be in the CQ; filter by user_data here.
     let (res, flags) = wait_for(ring, ACCEPT_UD)?;
     if res < 0 {

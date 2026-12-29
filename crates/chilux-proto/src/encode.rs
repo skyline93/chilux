@@ -54,6 +54,16 @@ impl<'a> Writer<'a> {
         self.errors
     }
 
+    /// Drop everything written after `len` bytes.
+    ///
+    /// Used to replace a reply that turned out to be wrong once the command
+    /// finished, for example a write that could not be journaled.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.buf.len() {
+            self.buf.truncate(len);
+        }
+    }
+
     /// `+OK`
     pub fn ok(&mut self) {
         self.simple(b"OK");

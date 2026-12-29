@@ -2,42 +2,39 @@ use super::*;
 
 #[test]
 fn expire_family_and_ttl() {
-    let (mut db, mut ctx) = (Db::new(0), new_ctx());
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET k v")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "TTL k")), ":-1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "PTTL k")), ":-1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "TTL missing")), ":-2\r\n");
+    let (db, mut ctx) = (Db::new(0), new_ctx());
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET k v")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "TTL k")), ":-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "PTTL k")), ":-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "TTL missing")), ":-2\r\n");
 
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 100")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "TTL k")), ":100\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 100")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "TTL k")), ":100\r\n");
     assert!(matches!(db.ttl_status(b"k"), TtlStatus::Millis(ms) if ms > 99_000));
 
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "PEXPIRE k 5000")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "PEXPIRE k 5000")), ":1\r\n");
     assert!(matches!(db.ttl_status(b"k"), TtlStatus::Millis(ms) if ms <= 5000));
 
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "PERSIST k")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "TTL k")), ":-1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "PERSIST k")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "PERSIST k")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "TTL k")), ":-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "PERSIST k")), ":0\r\n");
 
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE missing 10")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE missing 10")), ":0\r\n");
 
     // A negative TTL deletes immediately.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k -1")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXISTS k")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k -1")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXISTS k")), ":0\r\n");
 
     // The same applies to an absolute time in the past.
-    assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "SET gone v PX 100000")),
-        "+OK\r\n"
-    );
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIREAT gone 1")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET gone")), "$-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET gone v PX 100000")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIREAT gone 1")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GET gone")), "$-1\r\n");
 
     // A future absolute time is converted via the system clock.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET at v")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET at v")), "+OK\r\n");
     let when = crate::dispatch::wall_now_ms() + 60_000;
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, &format!("PEXPIREAT at {when}"))),
+        s(&cmd(&db, &mut ctx, &format!("PEXPIREAT at {when}"))),
         ":1\r\n"
     );
     assert!(matches!(db.ttl_status(b"at"), TtlStatus::Millis(ms) if ms > 50_000 && ms <= 60_000));
@@ -45,52 +42,52 @@ fn expire_family_and_ttl() {
 
 #[test]
 fn past_absolute_expiry_deletes_immediately() {
-    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    let (db, mut ctx) = (Db::new(0), new_ctx());
 
     // SET PXAT in the past: the key expires on write, and later reads must not see the old value.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET k old PXAT 1")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXISTS k")), ":0\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GETSET k new")), "$-1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET k")), "$3\r\nnew\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET k old PXAT 1")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXISTS k")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GETSET k new")), "$-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GET k")), "$3\r\nnew\r\n");
 
     // When SET ... GET overwrites an expired entry that has not been reclaimed, the old value counts as missing.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET x old PXAT 1")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET x new GET")), "$-1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET x")), "$3\r\nnew\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET x old PXAT 1")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET x new GET")), "$-1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GET x")), "$3\r\nnew\r\n");
 
     // GETEX EXAT in the past: return the value and delete immediately.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET y v")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GETEX y EXAT 1")), "$1\r\nv\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXISTS y")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET y v")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GETEX y EXAT 1")), "$1\r\nv\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXISTS y")), ":0\r\n");
 }
 
 #[test]
 fn expire_condition_options() {
-    let (mut db, mut ctx) = (Db::new(0), new_ctx());
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET k v")), "+OK\r\n");
+    let (db, mut ctx) = (Db::new(0), new_ctx());
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET k v")), "+OK\r\n");
 
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 100 NX")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 200 NX")), ":0\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 200 XX")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 100 GT")), ":0\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 300 GT")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 200 LT")), ":1\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXPIRE k 400 LT")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 100 NX")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 200 NX")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 200 XX")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 100 GT")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 300 GT")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 200 LT")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXPIRE k 400 LT")), ":0\r\n");
 
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "EXPIRE k 10 NX XX")),
+        s(&cmd(&db, &mut ctx, "EXPIRE k 10 NX XX")),
         "-ERR NX and XX, GT or LT options at the same time are not compatible\r\n"
     );
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "EXPIRE k 10 GT LT")),
+        s(&cmd(&db, &mut ctx, "EXPIRE k 10 GT LT")),
         "-ERR GT and LT options at the same time are not compatible\r\n"
     );
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "EXPIRE k 10 NX BOGUS")),
+        s(&cmd(&db, &mut ctx, "EXPIRE k 10 NX BOGUS")),
         "-ERR syntax error\r\n"
     );
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "EXPIREAT k 9223372036854775807")),
+        s(&cmd(&db, &mut ctx, "EXPIREAT k 9223372036854775807")),
         "-ERR invalid expire time in 'expireat' command\r\n"
     );
 }
@@ -211,26 +208,26 @@ fn memory_breakdown_counts_entries_slots_and_wheel() {
 
 #[test]
 fn scan_keys_randomkey_and_rename() {
-    let (mut db, mut ctx) = (Db::new(0), new_ctx());
+    let (db, mut ctx) = (Db::new(0), new_ctx());
     for i in 0..50u32 {
         assert_eq!(
-            s(&cmd(&mut db, &mut ctx, &format!("SET user:{i} v"))),
+            s(&cmd(&db, &mut ctx, &format!("SET user:{i} v"))),
             "+OK\r\n"
         );
     }
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET other v")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET other v")), "+OK\r\n");
 
-    let reply = s(&cmd(&mut db, &mut ctx, "KEYS user:*"));
+    let reply = s(&cmd(&db, &mut ctx, "KEYS user:*"));
     assert!(reply.starts_with("*50\r\n"), "KEYS returned {reply}");
-    let reply = s(&cmd(&mut db, &mut ctx, "KEYS *"));
+    let reply = s(&cmd(&db, &mut ctx, "KEYS *"));
     assert!(reply.starts_with("*51\r\n"));
 
-    let reply = s(&cmd(&mut db, &mut ctx, "SCAN 0 COUNT 5000"));
+    let reply = s(&cmd(&db, &mut ctx, "SCAN 0 COUNT 5000"));
     assert!(
         reply.starts_with("*2\r\n$1\r\n0\r\n*51\r\n"),
         "SCAN returned {reply:?}"
     );
-    let reply = s(&cmd(&mut db, &mut ctx, "SCAN 0 MATCH user:1? COUNT 5000"));
+    let reply = s(&cmd(&db, &mut ctx, "SCAN 0 MATCH user:1? COUNT 5000"));
     assert!(reply.starts_with("*2\r\n$1\r\n0\r\n*10\r\n"));
 
     // Cursor iteration: a small COUNT returns batches, which still add up to all 50 keys.
@@ -251,38 +248,38 @@ fn scan_keys_randomkey_and_rename() {
     assert!(rounds > 1);
 
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "SCAN abc")),
+        s(&cmd(&db, &mut ctx, "SCAN abc")),
         "-ERR invalid cursor\r\n"
     );
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "SCAN 0 COUNT 0")),
+        s(&cmd(&db, &mut ctx, "SCAN 0 COUNT 0")),
         "-ERR syntax error\r\n"
     );
 
-    let random = s(&cmd(&mut db, &mut ctx, "RANDOMKEY"));
+    let random = s(&cmd(&db, &mut ctx, "RANDOMKEY"));
     assert!(random.starts_with('$'));
 
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET a v")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET b w")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "RENAME a b")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "GET b")), "$1\r\nv\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "EXISTS a")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET a v")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET b w")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "RENAME a b")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "GET b")), "$1\r\nv\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "EXISTS a")), ":0\r\n");
     assert_eq!(
-        s(&cmd(&mut db, &mut ctx, "RENAMENX a b")),
+        s(&cmd(&db, &mut ctx, "RENAMENX a b")),
         "-ERR no such key\r\n"
     );
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET c v")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "RENAMENX c b")), ":0\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "RENAMENX c c2")), ":1\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET c v")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "RENAMENX c b")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "RENAMENX c c2")), ":1\r\n");
 
     // Renaming to itself: Redis's RENAME returns OK, and RENAMENX treats the destination as existing and returns 0.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "RENAME c2 c2")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "RENAMENX c2 c2")), ":0\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "RENAME c2 c2")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "RENAMENX c2 c2")), ":0\r\n");
 
     // RENAME preserves the TTL.
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "SET t v EX 100")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "RENAME t moved")), "+OK\r\n");
-    assert_eq!(s(&cmd(&mut db, &mut ctx, "TTL moved")), ":100\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "SET t v EX 100")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "RENAME t moved")), "+OK\r\n");
+    assert_eq!(s(&cmd(&db, &mut ctx, "TTL moved")), ":100\r\n");
 }
 
 #[test]

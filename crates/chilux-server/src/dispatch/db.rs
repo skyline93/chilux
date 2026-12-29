@@ -2,7 +2,11 @@
 
 use super::*;
 
+mod config_dump;
+mod eviction;
 mod expire;
+mod expiry;
+mod flush;
 mod keys;
 mod persist;
 mod rename;
@@ -87,7 +91,15 @@ impl Db {
             run_id,
             persistence: OnceLock::new(),
             logging: AtomicBool::new(false),
+            replica_read_only: AtomicBool::new(true),
+            startup_config: std::sync::Mutex::new(None),
+            clients: Arc::new(crate::clients::ClientRegistry::new()),
         }
+    }
+
+    /// The registry of open client connections.
+    pub fn clients(&self) -> &Arc<crate::clients::ClientRegistry> {
+        &self.clients
     }
 
     /// Number of shards.
@@ -142,6 +154,49 @@ impl Db {
     /// Whether mutations are being journaled.
     pub fn logging_enabled(&self) -> bool {
         self.logging.load(Ordering::Acquire)
+    }
+
+    /// Reject writes while this server follows a master.
+    pub fn set_replica_read_only(&self, enabled: bool) {
+        self.replica_read_only.store(enabled, Ordering::Release);
+    }
+
+    /// Whether the read-only replica gate is enabled.
+    ///
+    /// The gate only applies to a server that actually follows a master; a
+    /// promoted replica accepts writes again.
+    pub fn replica_read_only(&self) -> bool {
+        self.replica_read_only.load(Ordering::Acquire)
+            && self
+                .replication()
+                .is_some_and(|replication| replication.is_replica())
+    }
+
+    /// Message of the last append-only file failure, when the journal is unhealthy.
+    ///
+    /// A write that could not be journaled must be reported as an error, and
+    /// later writes stay rejected until the journal recovers.
+    pub fn journal_error(&self) -> Option<String> {
+        let persistence = self.persistence.get()?;
+        let slot = persistence
+            .status
+            .aof_last_error
+            .lock()
+            .expect("aof error lock poisoned");
+        if slot.is_empty() {
+            None
+        } else {
+            Some(slot.clone())
+        }
+    }
+
+    /// Whether the journal is currently unhealthy.
+    ///
+    /// A cheap check that does not copy the error message.
+    pub fn journal_failed(&self) -> bool {
+        self.persistence
+            .get()
+            .is_some_and(|persistence| !persistence.status.aof_ok.load(Ordering::Acquire))
     }
 
     /// Record a journal sequence number restored by replay.
@@ -357,175 +412,6 @@ impl Db {
         self.active_expire.load(Ordering::Relaxed)
     }
 
-    /// Called on event-loop ticks: once due, a single thread scans every segment.
-    ///
-    /// A CAS elects the scanner so that worker threads do not all scan the whole
-    /// database at once; the budget is per segment, so one round removes at most
-    /// `ACTIVE_EXPIRE_BUDGET * segments` keys.
-    pub fn expire_tick(&self) -> usize {
-        if !self.active_expire_enabled() {
-            return 0;
-        }
-        let now = self.now_ms();
-        // Clear a due (or stale) minimum even when the scan itself is gated,
-        // otherwise `expire_poll_timeout` keeps returning zero and spins.
-        let floor = now.saturating_add(ACTIVE_EXPIRE_INTERVAL_MS);
-        let mut current = self.next_expire.load(Ordering::Relaxed);
-        while current <= now {
-            match self.next_expire.compare_exchange_weak(
-                current,
-                floor,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(seen) => current = seen,
-            }
-        }
-        let next = self.active_scan_at.load(Ordering::Relaxed);
-        if now < next {
-            return 0;
-        }
-        if self
-            .active_scan_at
-            .compare_exchange(
-                next,
-                now.saturating_add(ACTIVE_EXPIRE_INTERVAL_MS),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            return 0;
-        }
-        let removed = self.scan_expired(now);
-        // A stale minimum (a cancelled timer) must not spin the event loop:
-        // after a due wake, the next check is at the normal active-expire
-        // cadence. Future deadlines stay where `arm` put them.
-        let next = self.next_expire.load(Ordering::Relaxed);
-        if next <= now {
-            self.next_expire.store(
-                now.saturating_add(ACTIVE_EXPIRE_INTERVAL_MS),
-                Ordering::Relaxed,
-            );
-        }
-        removed
-    }
-
-    /// Event-loop timeout for active expiry, or `None` when no key has a TTL.
-    ///
-    /// Wakes at the real next deadline instead of polling every 50 ms; the
-    /// active-expire interval caps how long one round can wait, and a due
-    /// deadline returns zero so the next iteration scans immediately.
-    pub fn expire_poll_timeout(&self) -> Option<Duration> {
-        if !self.active_expire_enabled() || self.expires_count() == 0 {
-            return None;
-        }
-        let now = self.now_ms();
-        let next = self.next_expire.load(Ordering::Relaxed);
-        let wait = if next > now {
-            (next - now).min(ACTIVE_EXPIRE_INTERVAL_MS)
-        } else {
-            0
-        };
-        Some(Duration::from_millis(wait.max(1)))
-    }
-
-    fn scan_expired(&self, now: u64) -> usize {
-        let mut removed = 0;
-        for seg in &*self.segs {
-            removed += seg.write().expire_due(now, ACTIVE_EXPIRE_BUDGET);
-        }
-        if removed > 0 {
-            self.expired_keys
-                .fetch_add(removed as u64, Ordering::Relaxed);
-        }
-        removed
-    }
-
-    /// Test helper: run one scan round immediately under the event-loop rules (still gated by DEBUG SET-ACTIVE-EXPIRE).
-    #[cfg(test)]
-    pub fn scan_expired_now(&self) -> usize {
-        if !self.active_expire_enabled() {
-            return 0;
-        }
-        self.scan_expired(self.now_ms())
-    }
-
-    /// Evict up to [`MAX_EVICTIONS`] keys from any segment until `bytes` fit.
-    ///
-    /// The budget is global, so a write that lands in a nearly empty segment may
-    /// still be over the limit because other segments hold the data. Evicting
-    /// only from the target segment would return OOM even though victims exist
-    /// elsewhere. It uses `try_write`, so it can never deadlock; callers that
-    /// already hold segment write locks must drain the returned acknowledgement
-    /// receivers after dropping them.
-    pub(super) fn evict_globally(
-        &self,
-        policy: EvictionPolicy,
-        now_secs: u64,
-        bytes: usize,
-    ) -> Vec<Receiver<()>> {
-        if policy == EvictionPolicy::NoEviction
-            || !self.budget.is_limited()
-            || self.budget.deficit(bytes) == 0
-        {
-            return Vec::new();
-        }
-        if policy.is_volatile() && self.expires_count() == 0 {
-            return Vec::new();
-        }
-        let n = self.segs.len();
-        let start = (self
-            .rand
-            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) as usize)
-            % n;
-        let mut evicted = 0usize;
-        let mut acks = Vec::new();
-        while evicted < MAX_GLOBAL_EVICTIONS && self.budget.deficit(bytes) > 0 {
-            let mut progressed = false;
-            for k in 0..n {
-                let seg = &self.segs[(start + k) % n];
-                if let Some(mut guard) = seg.try_write() {
-                    if let Some(victim) = guard.table.evict(policy, now_secs, EVICTION_SAMPLES) {
-                        let key = victim.key().to_vec();
-                        guard.disarm(&victim);
-                        drop(victim);
-                        if let Some(ack) = guard.log(Record::Del { key }) {
-                            acks.push(ack);
-                        }
-                        evicted += 1;
-                        progressed = true;
-                    }
-                }
-                if self.budget.deficit(bytes) == 0 {
-                    break;
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-        if evicted > 0 {
-            self.evicted_keys
-                .fetch_add(evicted as u64, Ordering::Relaxed);
-        }
-        acks
-    }
-
-    /// Admission size for a write: the entry plus the slot growth the segment
-    /// will need. Read under a short shared lock.
-    fn required_bytes(&self, hash: u64, key: &[u8], value_len: usize) -> usize {
-        let guard = self.seg(hash).read();
-        // Overwriting an existing key does not grow the slot array.
-        let growth = if guard.table.get(hash, key).is_some() {
-            0
-        } else {
-            guard.table.slot_growth_for_insert()
-        };
-        chilux_store::ENTRY_HEADER_LEN + key.len() + value_len + growth
-    }
-
     /// Memory breakdown.
     pub fn memory_breakdown(&self) -> MemoryBreakdown {
         // Entry bytes live in the shared budget; summing `table.memory_used()`
@@ -550,35 +436,6 @@ impl Db {
     /// Whether the database holds no keys.
     pub fn is_empty(&self) -> bool {
         self.segs.iter().all(|s| s.read().table.is_empty())
-    }
-
-    /// Clear everything (FLUSHDB/FLUSHALL).
-    pub fn flush(&self) {
-        let handle = self.segs.first().and_then(|seg| seg.read().log.clone());
-        let Some(handle) = handle else {
-            for seg in &*self.segs {
-                seg.write().clear();
-            }
-            return;
-        };
-
-        // Take every lock: the flush marker must be ordered after every earlier effect and
-        // before every later one.
-        let mut guards: Vec<_> = self.segs.iter().map(|seg| seg.write()).collect();
-        let (ack, rx) = if handle.durable {
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let sent = handle.tx.send(LogMsg::Flush { ack }).is_ok();
-        for guard in guards.iter_mut() {
-            guard.clear();
-        }
-        drop(guards);
-        if sent {
-            wait_ack(rx);
-        }
     }
 
     /// First step of batch prefetching: hash the key and prefetch its starting slot.

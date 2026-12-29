@@ -1,0 +1,4 @@
+id	tool	server	test	data_size	pipeline	connections	seconds	client_cpu_pct	client_thread_cpu_pct	raw
+v02-p1-get-32-p16	memtier	redis	get	32	16	64	30	481.6	30.1	bench/results/v0.2/redis/v02-p1-get-32-p16/raw.txt
+v02-p2-set-32-p1	memtier	redis	set	32	1	64	30	586.5	36.7	bench/results/v0.2/redis/v02-p2-set-32-p1/raw.txt
+v02-p3-mix-1k-p16	memtier	redis	mixed	1024	16	64	30	501.9	31.4	bench/results/v0.2/redis/v02-p3-mix-1k-p16/raw.txt

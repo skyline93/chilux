@@ -28,10 +28,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from crash import Resp, free_port, kill, ROOT
+from crash import Resp, free_port, kill, ROOT, wait_port_free
 
 
 def start(binary: str, port: int, directory: str, threads: int) -> subprocess.Popen:
+    wait_port_free(port)
     process = subprocess.Popen(
         [binary, "--port", str(port), "--threads", str(threads), "--dir", directory],
         stdout=subprocess.DEVNULL,
@@ -99,10 +100,15 @@ def bgsave_in_progress(client: Resp) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--keys", type=int, default=1_000_000)
+    parser.add_argument("--keys", type=int, default=None)
     parser.add_argument("--value-size", type=int, default=1024)
     parser.add_argument("--baseline", type=float, default=5.0)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="short run for CI: a smaller data set",
+    )
     parser.add_argument(
         "--bin",
         default=os.environ.get(
@@ -113,6 +119,8 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    # An explicit flag always wins; `--quick` only lowers the default.
+    keys = args.keys if args.keys is not None else (50_000 if args.quick else 1_000_000)
     if not Path(args.bin).exists():
         print(f"binary not found: {args.bin}", file=sys.stderr)
         return 2
@@ -127,13 +135,13 @@ def main() -> int:
         probe_client = Resp(port, timeout=30)
         control = Resp(port, timeout=30)
 
-        total = args.keys * args.value_size
+        total = keys * args.value_size
         print(
-            f"dataset: {args.keys} keys x {args.value_size} B = {total / 1e9:.2f} GB; "
+            f"dataset: {keys} keys x {args.value_size} B = {total / 1e9:.2f} GB; "
             f"threads={args.threads}; {args.bin}"
         )
         started = time.time()
-        preload(data, args.keys, args.value_size)
+        preload(data, keys, args.value_size)
         print(f"preload: {time.time() - started:.1f}s, dbsize={data.command('DBSIZE')}")
 
         counter = 0
@@ -184,10 +192,20 @@ def main() -> int:
         started = time.time()
         server = start(args.bin, port, directory, args.threads)
         restore_seconds = time.time() - started
-        restored = Resp(port, timeout=30)
-        dbsize = restored.command("DBSIZE")
-        print(f"restore: {restore_seconds:.2f}s, dbsize={dbsize}")
-        restored.close()
+        try:
+            restored = Resp(port, timeout=30)
+            dbsize = restored.command("DBSIZE")
+            print(f"restore: {restore_seconds:.2f}s, dbsize={dbsize}")
+            restored.close()
+        except Exception:
+            if server.poll() is not None:
+                err = server.stderr.read().decode("utf-8", "replace")
+                print(f"restored server exited with {server.returncode}:\n{err}", file=sys.stderr)
+            else:
+                kill(server)
+                err = server.stderr.read().decode("utf-8", "replace")
+                print(f"restored server did not answer; stderr:\n{err}", file=sys.stderr)
+            raise
         return 0
     finally:
         for client in (data, probe_client, control):

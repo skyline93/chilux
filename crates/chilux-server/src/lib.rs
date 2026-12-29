@@ -4,7 +4,9 @@
 //! lets compatibility tools, deterministic fuzz harnesses and integration tests parse
 //! protocol input and drive the command dispatcher in-process.
 
+pub mod clients;
 pub mod config;
+pub mod config_file;
 pub mod dispatch;
 pub mod evloop;
 pub mod health;
@@ -15,6 +17,7 @@ pub mod replication;
 pub mod server;
 pub mod shared;
 pub mod slowlog;
+pub mod stream;
 pub mod sys;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 pub mod uring_server;

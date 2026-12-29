@@ -7,7 +7,7 @@ fn new_ctx() -> ConnCtx {
 }
 
 /// Run every command in the input and return the concatenated replies.
-fn run(db: &mut Db, ctx: &mut ConnCtx, input: &[u8]) -> Vec<u8> {
+fn run(db: &Db, ctx: &mut ConnCtx, input: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut off = 0;
     while let Ok(Some((cmd, used))) = parse_command(input, off) {
@@ -28,7 +28,7 @@ fn run(db: &mut Db, ctx: &mut ConnCtx, input: &[u8]) -> Vec<u8> {
 }
 
 /// Encode a space-separated command like `"SET k v"` as a RESP array and run it.
-fn cmd(db: &mut Db, ctx: &mut ConnCtx, line: &str) -> Vec<u8> {
+fn cmd(db: &Db, ctx: &mut ConnCtx, line: &str) -> Vec<u8> {
     let parts: Vec<&str> = line.split(' ').collect();
     let mut input = format!("*{}\r\n", parts.len()).into_bytes();
     for p in parts {
@@ -44,4 +44,5 @@ fn s(v: &[u8]) -> String {
 mod concurrency;
 mod keys;
 mod server;
+mod server_config;
 mod strings;

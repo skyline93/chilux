@@ -5,7 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/chilux --bind 127.0.0.1 --port 6379 --threads 0 --dir /var/lib/chilux
+# The settings live in the configuration file; a command-line flag overrides it.
+ExecStart=/usr/local/bin/chilux --config /etc/chilux/chilux.conf
 Restart=on-failure
 RestartSec=1
 LimitNOFILE=65536
@@ -13,6 +14,10 @@ LimitNOFILE=65536
 DynamicUser=yes
 StateDirectory=chilux
 StateDirectoryMode=0750
+# The configuration file holds the settings; it may hold a password, so it
+# must not be readable by anyone else.
+ConfigurationDirectory=chilux
+ConfigurationDirectoryMode=0750
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -22,7 +27,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 MemoryDenyWriteExecute=yes
 LockPersonality=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 # io_uring needs io_uring_setup/enter/register; @system-service does not
 # include them. Listing the three syscalls keeps the default filter closed

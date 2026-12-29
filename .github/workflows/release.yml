@@ -32,6 +32,10 @@ jobs:
       - name: Check
         run: cargo xtask ci
 
+      # The tag, the workspace version and the changelog must agree.
+      - name: Release check
+        run: cargo xtask release-check --tag "${GITHUB_REF_NAME}"
+
   build:
     name: build ${{ matrix.suffix }}
     needs: check

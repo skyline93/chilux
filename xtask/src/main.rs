@@ -8,6 +8,8 @@
 //!   `bench/baseline-<os>-<arch>.tsv`; exit non-zero on a regression above 5%.
 //!   `--update` rewrites the baseline (baselines are machine-specific, so changing
 //!   hardware requires regenerating it).
+//! - `release-check`: verify that the version in `Cargo.toml`, the release tag
+//!   and the changelog agree before a release is published.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,12 +19,14 @@ use std::process::{Command, exit};
 const REGRESSION_LIMIT: f64 = 0.05;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = &args[1.min(args.len())..];
+    match args.first().map(String::as_str) {
         Some("ci") => ci(),
         Some("fmt") => cargo(&["fmt", "--all"]),
         Some("bench") => bench(),
-        Some("bench-check") => bench_check(args.any(|a| a == "--update")),
+        Some("bench-check") => bench_check(rest.iter().any(|a| a == "--update")),
+        Some("release-check") => release_check(rest),
         Some(other) => {
             eprintln!("xtask: unknown subcommand `{other}`");
             usage();
@@ -36,7 +40,97 @@ fn main() {
 }
 
 fn usage() {
-    eprintln!("usage: cargo xtask <ci|fmt|bench|bench-check [--update]>");
+    eprintln!(
+        "usage: cargo xtask <ci|fmt|bench|bench-check [--update]|release-check [--tag vX.Y.Z]>"
+    );
+}
+
+/// Verify that the version, the tag and the changelog agree.
+///
+/// The workspace version in `Cargo.toml` is the single project version. A
+/// release needs a matching section in `CHANGELOG.md` with at least one entry,
+/// and a tag of the same name.
+fn release_check(args: &[String]) {
+    // The tag may be given with `--tag vX.Y.Z` or in the environment.
+    let mut tag = std::env::var("CHILUX_RELEASE_TAG").ok();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--tag" {
+            match args.get(index + 1) {
+                Some(value) => tag = Some(value.clone()),
+                None => {
+                    eprintln!("release-check: --tag needs a value");
+                    exit(1);
+                }
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    let version = workspace_version();
+    let Some(version) = version else {
+        eprintln!("release-check: cannot read the workspace version from Cargo.toml");
+        exit(1);
+    };
+    if let Some(tag) = &tag {
+        let expected = format!("v{version}");
+        if tag != &expected {
+            eprintln!(
+                "release-check: the tag is `{tag}`, but the workspace version is `{version}`"
+            );
+            eprintln!("release-check: the tag must be `{expected}`");
+            exit(1);
+        }
+    }
+
+    let changelog = fs::read_to_string("CHANGELOG.md").unwrap_or_else(|err| {
+        eprintln!("release-check: cannot read CHANGELOG.md: {err}");
+        exit(1);
+    });
+    let heading = format!("## [{version}]");
+    let Some(start) = changelog.find(&heading) else {
+        eprintln!("release-check: CHANGELOG.md has no `{heading}` section");
+        exit(1);
+    };
+    let rest = &changelog[start + heading.len()..];
+    let end = rest
+        .find("\n## ")
+        .map(|index| index + 1)
+        .unwrap_or(rest.len());
+    let section = &rest[..end];
+    let entries = section
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- "))
+        .count();
+    if entries == 0 {
+        eprintln!("release-check: the `{heading}` section of CHANGELOG.md has no entry");
+        exit(1);
+    }
+    println!("release-check: version {version}, {entries} changelog entr(y/ies)");
+    if tag.is_none() {
+        println!("release-check: no tag given; only the version and the changelog were checked");
+    }
+}
+
+/// The workspace version from `Cargo.toml`.
+fn workspace_version() -> Option<String> {
+    let text = fs::read_to_string("Cargo.toml").ok()?;
+    let mut in_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[workspace.package]";
+            continue;
+        }
+        if in_package {
+            if let Some(value) = line.strip_prefix("version") {
+                let value = value.trim_start().strip_prefix('=')?.trim();
+                return Some(value.trim_matches('"').to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn ci() {

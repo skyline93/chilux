@@ -40,6 +40,11 @@ jobs:
       - name: Check
         run: cargo xtask ci
 
+      # The light version of the release gate: the workspace version and the
+      # changelog must agree. The tag is only checked in the release workflow.
+      - name: Release check
+        run: cargo xtask release-check
+
   clients:
     name: client smoke tests
     runs-on: ubuntu-latest
@@ -63,6 +68,125 @@ jobs:
       # Exercises redis-py, go-redis, node-redis and jedis against one server.
       - name: Run client smoke tests
         run: tests/clients/run.sh
+
+  tcl:
+    name: upstream redis tests (tcl subset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Install tcl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tcl
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # Fetches the pinned Redis 7.2.5 test suite and runs the subset whose
+      # commands chilux implements; see docs/compatibility.md.
+      - name: Upstream Redis TCL subset
+        run: tests/tcl/run.sh
+
+  persistence:
+    name: persistence and replication
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # Short runs of the persistence and replication checks. The long runs
+      # (repeated crash loops, sanitizers, soak) stay in the nightly workflow.
+      - name: Crash consistency
+        run: tests/persistence/crash.py --quick
+
+      - name: Replication
+        run: tests/persistence/replication.py --quick
+
+      - name: Replication authentication
+        run: tests/persistence/replication_auth.py
+
+      - name: Snapshot latency
+        run: tests/persistence/snapshot_latency.py --quick
+
+      - name: Append-only rewrite
+        run: tests/persistence/rewrite.py
+
+  client-registry:
+    name: client list and kill
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # CLIENT LIST and CLIENT KILL on one thread and on several.
+      - name: Single-threaded
+        run: tests/control/client.py --threads 1
+
+      - name: Shared data plane
+        run: tests/control/client.py --threads 4
+
+  socket:
+    name: unix domain socket
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # The socket permissions, the data plane over the socket and the
+      # behaviour when the socket is already taken.
+      - name: Unix domain socket
+        run: tests/socket/unix_socket.py
+
+  configuration:
+    name: configuration file
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server
+        run: cargo build --release -p chilux-server
+
+      # Reads a configuration file, checks the precedence over the command line
+      # and the error messages, and round-trips CONFIG REWRITE.
+      - name: Configuration file
+        run: tests/config/config_file.py
 
   fuzz:
     name: fuzz smoke

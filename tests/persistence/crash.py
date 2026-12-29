@@ -39,6 +39,29 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+def wait_port_free(port: int, timeout: float = 5.0) -> None:
+    """Wait until a listener can bind `port` again.
+
+    After a SIGKILL, an io_uring server's listening socket is released
+    asynchronously: it stays in LISTEN for a few milliseconds with no process
+    left to serve it. A restarted server that has not bound yet lets the
+    readiness probe reach that dying listener, which accepts the connection
+    and then resets it once the kernel tears the ring down.
+    """
+    deadline = time.time() + timeout
+    while True:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                return
+            except OSError:
+                pass
+        if time.time() >= deadline:
+            raise RuntimeError(f"port {port} was still in use after {timeout}s")
+        time.sleep(0.005)
+
+
 class Resp:
     def __init__(self, port: int, timeout: float = 3.0):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
@@ -108,6 +131,7 @@ class Resp:
 
 
 def start_server(binary: str, port: int, directory: str, policy: str, threads: int):
+    wait_port_free(port)
     process = subprocess.Popen(
         [
             binary,
@@ -228,6 +252,13 @@ def one_iteration(binary: str, policy: str, threads: int, index: int) -> str | N
                 if killed_at - stamp > 1.2 and key not in restored:
                     return f"{key} lost {killed_at - stamp:.2f}s before the kill"
         return None
+    except Exception:
+        if process is not None:
+            kill(process)
+            err = process.stderr.read().decode("utf-8", "replace")
+            if err:
+                print(f"server stderr:\n{err}", file=sys.stderr)
+        raise
     finally:
         if client is not None:
             client.close()
@@ -238,8 +269,13 @@ def one_iteration(binary: str, policy: str, threads: int, index: int) -> str | N
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--iterations", type=int, default=100)
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--iterations", type=int, default=None)
+    parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="short run for CI: three iterations instead of a hundred",
+    )
     parser.add_argument(
         "--bin",
         default=os.environ.get(
@@ -250,24 +286,27 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    # An explicit flag always wins; `--quick` only lowers the defaults.
+    iterations = args.iterations if args.iterations is not None else (3 if args.quick else 100)
+    threads = args.threads if args.threads is not None else 4
     if not Path(args.bin).exists():
         print(f"binary not found: {args.bin}", file=sys.stderr)
         return 2
 
-    print(f"crash test: {args.iterations} iterations, {args.threads} threads, {args.bin}")
+    print(f"crash test: {iterations} iterations, {threads} threads, {args.bin}")
     print(f"host: {os.uname().sysname} {os.uname().release} {os.uname().machine}")
     failures = 0
     started = time.time()
-    for i in range(args.iterations):
+    for i in range(iterations):
         policy = "always" if i % 2 == 0 else "everysec"
-        problem = one_iteration(args.bin, policy, args.threads, i)
+        problem = one_iteration(args.bin, policy, threads, i)
         if problem:
             failures += 1
             print(f"[{i:3d}] {policy:8s} FAIL: {problem}")
         else:
             print(f"[{i:3d}] {policy:8s} ok")
     elapsed = time.time() - started
-    print(f"\n{args.iterations - failures}/{args.iterations} iterations recovered cleanly in {elapsed:.1f}s")
+    print(f"\n{iterations - failures}/{iterations} iterations recovered cleanly in {elapsed:.1f}s")
     return 1 if failures else 0
 
 

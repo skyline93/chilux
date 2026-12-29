@@ -1,0 +1,3 @@
+id,server,tool,test,data_size,pipeline,connections,client_cpu_pct,client_thread_cpu_pct,rps,p50_ms,p99_ms,p999_ms,status
+persist-get-32-p16,chilux,memtier,get,32,16,64,680.7,42.5,2920757.04,0.319,0.831,1.799,ok
+persist-mix-1k-p16,chilux,memtier,mixed,1024,16,64,425.2,26.6,2031748.7,0.431,1.815,6.751,ok

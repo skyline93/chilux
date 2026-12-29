@@ -24,15 +24,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use chilux_proto::RespVersion;
 use crossbeam_channel::Receiver;
 
-use mio::net::{TcpListener, TcpStream};
+use mio::net::TcpListener;
 
 use crate::config::Config;
 use crate::dispatch::{ConnCtx, Db};
 use crate::evloop::{self, EventLoop, Waker};
 use crate::pipeline::{PROTOCOL_TOO_BIG, process_buffer};
-use crate::replication::{DRAIN_CHUNK, PsyncRequest, ReplicaSink};
+use crate::replication::{DRAIN_CHUNK, PsyncRequest, REPLICA_INPUT_LIMIT, ReplicaSink};
+use crate::stream::Stream;
+
+mod accept;
+mod lifecycle;
+mod replica;
+mod session;
 use chilux_net::{Conn, NetConfig};
 
 /// Connection token (connection index within this core). 0 is reserved for the listening socket.
@@ -40,6 +47,8 @@ type Token = u32;
 
 /// Fixed token for the listening socket; connection tokens start at 1.
 const LISTENER: Token = 0;
+/// The token of the Unix domain socket listener.
+const LISTENER_UNIX: Token = 1;
 
 /// Idle wait policy for `kevent64`. Defaults to `None` (sleep until an event);
 /// `CHILUX_POLL_US=<microseconds>` switches to a short timed sleep, used to quantify
@@ -73,6 +82,10 @@ pub struct Server {
     /// mode only the acceptor thread has one, worker threads leave `listener` as `None`
     /// and receive connections from `inbox`.
     listener: Option<TcpListener>,
+    /// The Unix domain socket listener, when one is configured.
+    unix_listener: Option<mio::net::UnixListener>,
+    /// The path of the Unix domain socket, reported as the peer address.
+    unix_path: String,
     net: NetConfig,
     db: Arc<Db>,
     /// Indexed by token (`Token(0)` is the listening socket, connections start at 1).
@@ -83,10 +96,6 @@ pub struct Server {
     free: Vec<Token>,
     /// Next never-used token.
     next_token: Token,
-    /// Base for `CLIENT ID`. 0 in single-threaded mode; in shared mode each thread owns the high 32 bits.
-    id_base: u64,
-    /// Next connection number within this thread (kept monotonic even when slots are reused).
-    next_id: u64,
     /// Connections handed over by the acceptor in shared mode. Arrival is signalled by `EVFILT_USER`.
     inbox: Option<Receiver<NewConn>>,
     /// Reused event snapshot, avoiding a `Vec` allocation on every poll wakeup.
@@ -104,14 +113,14 @@ pub struct Server {
 
 /// One accepted connection handed over by the acceptor thread.
 pub struct NewConn {
-    pub stream: mio::net::TcpStream,
+    pub stream: Stream,
     pub id: u64,
     pub peer: String,
     pub local: String,
 }
 
 struct Client {
-    stream: TcpStream,
+    stream: Stream,
     conn: Conn,
     ctx: ConnCtx,
     /// Whether `WRITABLE` is currently registered.
@@ -120,6 +129,10 @@ struct Client {
     want_read: bool,
     /// Output-only replication mailbox after `PSYNC`.
     replica: Option<Arc<ReplicaSink>>,
+    /// Replication record this connection is registered as, `0` when it is not a replica.
+    replica_id: u64,
+    /// The registry entry of this connection.
+    entry: Option<Arc<crate::clients::ClientEntry>>,
 }
 
 impl Server {
@@ -130,21 +143,44 @@ impl Server {
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no address to bind"))?;
-        let listener = TcpListener::bind(addr)?;
+        let listener = if cfg.port == 0 {
+            None
+        } else {
+            Some(TcpListener::bind(addr)?)
+        };
+        let unix_listener = if cfg.unixsocket.is_empty() {
+            None
+        } else {
+            Some(crate::stream::bind_unix(
+                std::path::Path::new(&cfg.unixsocket),
+                cfg.unixsocketperm,
+            )?)
+        };
+        if listener.is_none() && unix_listener.is_none() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "no listener: --port 0 disables TCP, so --unixsocket is required",
+            ));
+        }
         let mut poll = evloop::new()?;
-        poll.set_interest(AsRawFd::as_raw_fd(&listener), LISTENER, true, false);
+        if let Some(listener) = listener.as_ref() {
+            poll.set_interest(AsRawFd::as_raw_fd(listener), LISTENER, true, false);
+        }
+        if let Some(unix_listener) = unix_listener.as_ref() {
+            poll.set_interest(unix_listener.as_raw_fd(), LISTENER_UNIX, true, false);
+        }
 
         let net = cfg.net_config();
         Ok(Self {
             poll,
-            listener: Some(listener),
+            listener,
+            unix_listener,
+            unix_path: cfg.unixsocket.clone(),
             net,
             db,
             clients: Vec::new(),
             free: Vec::new(),
-            next_token: 1,
-            id_base: 0,
-            next_id: 1,
+            next_token: 2,
             inbox: None,
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
@@ -157,24 +193,25 @@ impl Server {
     /// Shared mode: start a server on a listener already bound by the calling thread,
     /// with the data plane shared across the other threads.
     ///
-    /// `listener` must already be non-blocking; `id_base` keeps the threads' `CLIENT ID`s disjoint.
+    /// `listener` must already be non-blocking; the client identifiers come from
+    /// the server-wide registry, so the threads' identifiers never collide.
     pub fn shared(
         db: Arc<Db>,
         net: NetConfig,
-        id_base: u64,
+        _id_base: u64,
         poll: Box<dyn EventLoop>,
         inbox: Receiver<NewConn>,
     ) -> Self {
         Self {
             poll,
             listener: None,
+            unix_listener: None,
+            unix_path: String::new(),
             net,
             db,
             clients: Vec::new(),
             free: Vec::new(),
-            next_token: 1,
-            id_base,
-            next_id: 1,
+            next_token: 2,
             inbox: Some(inbox),
             ready: Vec::with_capacity(1024),
             idle_timeout: idle_timeout_from_env(),
@@ -231,6 +268,10 @@ impl Server {
                 self.idle_timeout
             });
             self.poll.poll(timeout)?;
+            // The poll may have blocked for a while: refresh the clock before the
+            // commands of this batch read it, so their age and idle figures are
+            // current.
+            self.db.tick();
 
             self.ready.clear();
             let mut quit = false;
@@ -253,14 +294,17 @@ impl Server {
                 // An empty scan still has to disconnect idle clients; the
                 // sweep is rate-limited, so this is cheap.
                 self.sweep_idle_if_due();
+                self.close_killed();
                 spins_left = 0;
                 continue;
             }
+            self.close_killed();
 
             for i in 0..self.ready.len() {
                 let (token, readable, writable) = self.ready[i];
                 match &self.listener {
                     Some(_) if token == LISTENER => self.accept_ready(),
+                    Some(_) if token == LISTENER_UNIX => self.accept_ready_unix(),
                     _ => self.on_event(token, readable, writable),
                 }
             }
@@ -332,364 +376,6 @@ impl Server {
             .is_some_and(|c| c.ctx.closing && c.conn.backlog() == 0)
         {
             self.close(token);
-        }
-    }
-
-    fn accept_ready(&mut self) {
-        // As above: take the listener out so the accept loop can use `&mut self`, then put it back.
-        let Some(listener) = self.listener.take() else {
-            return;
-        };
-        loop {
-            match listener.accept() {
-                Ok((stream, peer)) => {
-                    let local = stream
-                        .local_addr()
-                        .map(|a| a.to_string())
-                        .unwrap_or_default();
-                    if self.net.tcp_nodelay {
-                        let _ = stream.set_nodelay(true);
-                    }
-                    if !self.attach(stream, 0, peer.to_string(), local) {
-                        continue;
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        self.listener = Some(listener);
-    }
-
-    /// Attach a connection to this thread's event loop. `id == 0` means use the thread's own connection number.
-    ///
-    /// Returns `false` when the connection was rejected (`maxclients`) or no
-    /// token is available; the stream is already shut down in that case.
-    fn attach(&mut self, stream: TcpStream, id: u64, peer: String, local: String) -> bool {
-        if !self.db.try_connection_opened() {
-            let _ = stream.shutdown(Shutdown::Both);
-            return false;
-        }
-        let token = match self.free.pop() {
-            Some(token) => token,
-            None => {
-                let token = self.next_token;
-                let Some(next) = token.checked_add(1) else {
-                    self.db.connection_closed();
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return false;
-                };
-                self.next_token = next;
-                token
-            }
-        };
-        self.poll
-            .set_interest(AsRawFd::as_raw_fd(&stream), token, true, false);
-
-        let id = if id == 0 {
-            let id = self.id_base + self.next_id;
-            self.next_id += 1;
-            id
-        } else {
-            id
-        };
-        let mut ctx = ConnCtx::new(id, peer, local);
-        ctx.fd = AsRawFd::as_raw_fd(&stream);
-        if self.clients.len() <= token as usize {
-            self.clients.resize_with(token as usize + 1, || None);
-        }
-        self.clients[token as usize] = Some(Client {
-            stream,
-            conn: Conn::new(&self.net),
-            ctx,
-            want_write: false,
-            want_read: true,
-            replica: None,
-        });
-        self.open_clients += 1;
-        true
-    }
-
-    /// Drain the socket. Returning `false` means the connection should be closed.
-    ///
-    /// Read until `WouldBlock` rather than stopping at a "short read": one `kevent64`
-    /// wakeup measures about 22µs on this machine, while one extra `recv` costs only 0.3µs.
-    /// A pipelined batch of 16 commands is often split across several TCP segments, and
-    /// stopping at a short read turns the whole batch into several wakeups, each carrying
-    /// only three or four commands — with 6 threads in shared mode, measured polls/op is
-    /// about 1/3.4 at 22µs each, with the CPU spent entirely on wakeups.
-    fn read_and_dispatch(&mut self, token: Token) -> bool {
-        let Some(client) = self
-            .clients
-            .get_mut(token as usize)
-            .and_then(Option::as_mut)
-        else {
-            return true;
-        };
-
-        client.ctx.last_active = Instant::now();
-        let mut input = 0usize;
-        loop {
-            match client.conn.read_from(&mut client.stream) {
-                Ok(0) => return false, // peer closed
-                // Keep reading until the kernel queue is actually empty.
-                Ok(n) => {
-                    input += n;
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::InvalidData => {
-                    // The read buffer is full without a complete command.
-                    client.conn.write_buf().extend_from_slice(PROTOCOL_TOO_BIG);
-                    self.db.add_error_replies(1);
-                    return false;
-                }
-                Err(_) => return false,
-            }
-        }
-
-        if input > 0 {
-            self.db.add_net_input(input);
-        }
-        self.process(token)
-    }
-
-    /// Parse and execute every complete command in the read buffer. Returning `false`
-    /// means a protocol error and the connection should be closed.
-    ///
-    /// The real batching lives in [`crate::pipeline::process_buffer`]; this only borrows the
-    /// connection's read and write buffers together and discards the consumed prefix.
-    fn process(&mut self, token: Token) -> bool {
-        let Some(client) = self
-            .clients
-            .get_mut(token as usize)
-            .and_then(Option::as_mut)
-        else {
-            return true;
-        };
-
-        // Borrow the read buffer (read-only) and write buffer (writable) together: replies go
-        // straight into the connection's write buffer, avoiding an intermediate buffer and a
-        // full copy (an expensive copy for large values).
-        if client.replica.is_some() {
-            // Replication links are output-only in this implementation: discard anything
-            // the peer sends (REPLCONF ACK and the like).
-            let len = client.conn.read_buf().len();
-            client.conn.consume(len);
-            return true;
-        }
-
-        client.ctx.rbuf_len = client.conn.read_len();
-        client.ctx.rbuf_cap = client.conn.read_capacity();
-        client.ctx.wbuf_len = client.conn.output_len();
-        client.ctx.wbuf_cap = client.conn.output_capacity();
-        let already_sent = client
-            .conn
-            .output_len()
-            .saturating_sub(client.conn.backlog());
-        let (buf, wbuf) = client.conn.split();
-        let (off, ok) = process_buffer(
-            &self.db,
-            &mut client.ctx,
-            buf,
-            wbuf,
-            self.net.write_buf_max,
-            already_sent,
-        );
-        client.conn.consume(off);
-        client.ctx.wbuf_len = client.conn.output_len();
-        client.ctx.wbuf_cap = client.conn.output_capacity();
-        let psync = client.ctx.psync.take();
-        if let Some(req) = psync {
-            self.start_replica(token, req);
-        }
-        ok
-    }
-
-    /// Turn a connection that sent `PSYNC` into a replication sink.
-    fn start_replica(&mut self, token: Token, req: PsyncRequest) {
-        let sink = ReplicaSink::new(self.poll.waker());
-        let Some(replication) = self.db.replication() else {
-            if let Some(Some(client)) = self.clients.get_mut(token as usize) {
-                client
-                    .conn
-                    .write_buf()
-                    .extend_from_slice(b"-ERR replication is not configured\r\n");
-                self.db.add_error_replies(1);
-            }
-            return;
-        };
-        match replication.serve_psync(req, Arc::clone(&sink)) {
-            Ok(()) => {
-                if let Some(Some(client)) = self.clients.get_mut(token as usize) {
-                    client.replica = Some(sink);
-                }
-            }
-            Err(err) => {
-                if let Some(Some(client)) = self.clients.get_mut(token as usize) {
-                    let msg = format!("-ERR {err}\r\n");
-                    client.conn.write_buf().extend_from_slice(msg.as_bytes());
-                }
-            }
-        }
-    }
-
-    /// Drain replication mailboxes into the connections' write buffers.
-    fn drain_replicas(&mut self) {
-        let mut again = false;
-        for token in 1..self.clients.len() {
-            let token = token as Token;
-            let drained = {
-                let Some(Some(client)) = self.clients.get_mut(token as usize) else {
-                    continue;
-                };
-                let Some(sink) = &client.replica else {
-                    continue;
-                };
-                if client.conn.over_high_water() {
-                    continue;
-                }
-                let moved = sink.drain_into(client.conn.write_buf(), DRAIN_CHUNK);
-                if moved > 0 {
-                    client.ctx.last_active = Instant::now();
-                }
-                (moved, sink.is_closed() && sink.is_empty(), !sink.is_empty())
-            };
-            if drained.0 > 0 {
-                let _ = self.flush(token);
-                self.update_interest(token);
-            }
-            if drained.1 {
-                self.close(token);
-            } else if drained.2 {
-                again = true;
-            }
-        }
-        if again {
-            let _ = self.waker().wake();
-        }
-    }
-
-    /// Event-loop diagnostic counters: `(poll calls, total nanoseconds, empty returns, empty-return nanoseconds)`.
-    pub fn poll_stats(&self) -> (u64, u64, u64, u64) {
-        self.poll.stats()
-    }
-
-    /// Push the write buffer to the socket. Returning `false` means a connection error and it should be closed.
-    fn flush(&mut self, token: Token) -> bool {
-        let Some(Some(client)) = self.clients.get_mut(token as usize) else {
-            return true;
-        };
-        match client.conn.flush_to(&mut client.stream) {
-            Ok(written) => {
-                if written > 0 {
-                    client.ctx.last_active = Instant::now();
-                    self.db.add_net_output(written);
-                    self.db.add_write_event();
-                }
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// Register `WRITABLE` while the write buffer has data left and withdraw it once drained, avoiding spurious wakeups.
-    /// Reading is withdrawn while the write buffer is over its high-water mark, so a slow consumer applies pressure to
-    /// its own connection instead of growing memory without bound.
-    fn update_interest(&mut self, token: Token) {
-        let Some(Some(client)) = self.clients.get_mut(token as usize) else {
-            return;
-        };
-        let want_write = client.conn.backlog() > 0;
-        let want_read = !client.conn.over_high_water();
-        if want_write == client.want_write && want_read == client.want_read {
-            return;
-        }
-        let fd = AsRawFd::as_raw_fd(&client.stream);
-        self.poll.set_interest(fd, token, want_read, want_write);
-        client.want_write = want_write;
-        client.want_read = want_read;
-    }
-
-    /// Best-effort send of any remaining replies, then close the connection.
-    fn close(&mut self, token: Token) {
-        if let Some(mut client) = self.clients.get_mut(token as usize).and_then(Option::take) {
-            if let Some(sink) = &client.replica {
-                sink.close();
-            }
-            self.db.connection_closed();
-            let _ = client.conn.flush_to(&mut client.stream);
-            let _ = client.stream.shutdown(Shutdown::Both);
-            self.free.push(token);
-            self.open_clients = self.open_clients.saturating_sub(1);
-        }
-    }
-
-    /// Disconnect clients that have been idle longer than `--timeout`.
-    fn idle_limit(&self) -> Option<Duration> {
-        let secs = self.db.timeout_secs();
-        (secs > 0).then(|| Duration::from_secs(secs))
-    }
-
-    fn sweep_idle_if_due(&mut self) {
-        if self.idle_limit().is_some() && self.last_sweep.elapsed() >= Duration::from_secs(1) {
-            self.sweep_idle();
-            self.last_sweep = Instant::now();
-        }
-    }
-
-    fn sweep_idle(&mut self) {
-        let Some(limit) = self.idle_limit() else {
-            return;
-        };
-        let now = Instant::now();
-        let mut stale = Vec::new();
-        for (index, client) in self.clients.iter().enumerate() {
-            if let Some(client) = client {
-                // Replication links are output-only; their activity is tracked
-                // when output is drained, and an idle master connection must
-                // not be closed by the client idle timeout.
-                if client.replica.is_none() && now.duration_since(client.ctx.last_active) >= limit {
-                    stale.push(index as Token);
-                }
-            }
-        }
-        for token in stale {
-            self.close(token);
-        }
-    }
-
-    /// Graceful shutdown: take connections already handed over, give in-flight
-    /// replies up to two seconds to drain, then close everything.
-    fn shutdown_drain(&mut self) {
-        self.drain_inbox();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let mut pending = false;
-            for token in 1..self.clients.len() {
-                let token = token as Token;
-                if self.clients[token as usize].is_none() {
-                    continue;
-                }
-                if !self.flush(token) {
-                    continue;
-                }
-                if self.clients[token as usize]
-                    .as_ref()
-                    .is_some_and(|client| client.conn.backlog() > 0)
-                {
-                    pending = true;
-                }
-            }
-            if !pending || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for token in 1..self.clients.len() {
-            self.close(token as Token);
         }
     }
 }
