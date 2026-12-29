@@ -3,6 +3,14 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A release that failed after the tag was pushed can be built again without
+  # moving the tag: the tag is given as an input and the tag is checked out.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish"
+        required: true
+        type: string
 
 # Read-only by default; only the publish job gets write/OIDC scopes.
 permissions:
@@ -14,6 +22,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The tag to build: the input on a dispatch, the pushed ref otherwise.
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   check:
@@ -22,6 +32,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       # The toolchain version comes from rust-toolchain.toml; do not repeat it here.
       - name: Install toolchain
@@ -34,7 +46,7 @@ jobs:
 
       # The tag, the workspace version and the changelog must agree.
       - name: Release check
-        run: cargo xtask release-check --tag "${GITHUB_REF_NAME}"
+        run: cargo xtask release-check --tag "${TAG}"
 
   build:
     name: build ${{ matrix.suffix }}
@@ -62,6 +74,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       # arm64 is built through QEMU on the amd64 runner.
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -76,12 +90,12 @@ jobs:
             --platform "${{ matrix.platform }}" \
             --load \
             --build-arg RUSTFLAGS="${{ matrix.rustflags }}" \
-            -t "chilux:${GITHUB_REF_NAME}-${{ matrix.docker_suffix }}" \
+            -t "chilux:${TAG}-${{ matrix.docker_suffix }}" \
             .
 
       - name: Collect release artifact
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.TAG }}
           SUFFIX: ${{ matrix.suffix }}
           PLATFORM: ${{ matrix.platform }}
           DOCKER_SUFFIX: ${{ matrix.docker_suffix }}
@@ -106,19 +120,19 @@ jobs:
     name: build ${{ matrix.suffix }}
     needs: check
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
-          # Native macOS builds: the binary links against the system libraries of
+          # Native macOS build: the binary links against the system libraries of
           # the runner, like every other macOS server.
-          - runner: macos-14
+          - runner: macos-latest
             suffix: aarch64-apple-darwin
-          - runner: macos-13
-            suffix: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       # The toolchain version comes from rust-toolchain.toml; do not repeat it here.
       - name: Install toolchain
@@ -131,7 +145,7 @@ jobs:
 
       - name: Collect release artifact
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.TAG }}
           SUFFIX: ${{ matrix.suffix }}
         run: |
           set -euo pipefail
@@ -159,6 +173,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Install toolchain
         run: rustup show
@@ -182,7 +198,7 @@ jobs:
 
       - name: Generate SBOM from Cargo.lock
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.TAG }}
         run: |
           set -euo pipefail
           cargo-sbom > "dist/chilux-${TAG}.spdx.json"
@@ -210,7 +226,7 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.TAG }}
         run: |
           gh release create "$TAG" \
             dist/*.tar.gz dist/SHA256SUMS dist/*.sig dist/*.pem dist/*.spdx.json \
