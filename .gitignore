@@ -14,5 +14,14 @@ tests/clients/python/.venv/
 tests/clients/node/node_modules/
 tests/clients/java/.jars/
 
+# Python SDK
+sdk/python/.venv/
+sdk/python/build/
+sdk/python/dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
 # Local agent settings (canonical dir is .agents; .claude is a symlink to it)
 .agents/settings.local.json
