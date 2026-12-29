@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-29
 
 ### Added
 
@@ -26,14 +26,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   settings can be changed at runtime with `CONFIG SET`.
 - The number of clients that wait for a deferred reply in `INFO clients`
   (`blocked_clients`) and in the Prometheus endpoint.
-
-### Fixed
-
-- A replica that resumed with `+CONTINUE` reported an empty master replication id.
-
-## [0.2.0] - 2026-12-28
-
-### Added
 
 - Snapshots (`SAVE`, `BGSAVE`, `LASTSAVE`) in a versioned, CRC32C-checked shard format,
   written without `fork` and installed with an atomic rename.
@@ -83,6 +75,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A replica that resumed with `+CONTINUE` reported an empty master replication id.
 - A partial resynchronisation queues its `+CONTINUE` header before any published
   byte: the header and the backlog range are queued under the lock that orders
   the stream, so a replica can no longer read a command before the header.

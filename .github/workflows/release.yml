@@ -102,9 +102,55 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    name: build ${{ matrix.suffix }}
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Native macOS builds: the binary links against the system libraries of
+          # the runner, like every other macOS server.
+          - runner: macos-14
+            suffix: aarch64-apple-darwin
+          - runner: macos-13
+            suffix: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # The toolchain version comes from rust-toolchain.toml; do not repeat it here.
+      - name: Install toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build
+        run: cargo build --release -p chilux-server
+
+      - name: Collect release artifact
+        env:
+          TAG: ${{ github.ref_name }}
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/chilux dist/chilux
+          chmod +x dist/chilux
+          tar -C dist -czf "dist/chilux-${TAG}-${SUFFIX}.tar.gz" chilux
+          rm dist/chilux
+          ls -l dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chilux-${{ matrix.suffix }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish:
     name: publish ${{ github.ref_name }}
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

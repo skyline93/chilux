@@ -54,6 +54,8 @@ Notes:
   `x86_64_v3-linux-musl` build (`-C target-cpu=x86-64-v3`, requires AVX2/BMI2) and an
   `aarch64-linux-musl` build. Pass
   `--build-arg RUSTFLAGS="-C target-cpu=x86-64-v3"` to reproduce the v3 variant.
+- The macOS builds are published as `aarch64-apple-darwin` and `x86_64-apple-darwin`
+  tarballs, so a host without a Rust toolchain can run the server directly.
 
 ### Container + benchmark in one command
 
@@ -172,8 +174,11 @@ sets `--requirepass`. A replica answers client writes with the Redis `READONLY` 
 redis-cli -h 10.0.0.11 REPLICAOF NO ONE
 ```
 
-Point former clients at the promoted node. This version has no automatic failover and
-replicas accept writes; keep replicas read-only by convention until promotion.
+Point former clients at the promoted node. There is no automatic failover yet: a replica is
+promoted by hand, and the replicas stay read-only until it is done. A client that needs its
+write to be replicated before it proceeds can wait for it with `WAIT`, and a master that
+lost its replicas can refuse writes with `--min-replicas-to-write`, so an isolated master
+does not accept writes that no replica will ever receive.
 
 The journal grows with the write volume. Compact it with `BGREWRITEAOF`, which writes a
 fresh image of the data set in a background thread and replaces the journal with an atomic

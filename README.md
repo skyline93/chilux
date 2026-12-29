@@ -9,12 +9,11 @@ low tail latency, multi-core throughput and compact per-key memory usage.
 
 ## Project status
 
-v0.2.0 is the current release. It covers the string data type, expiry, eviction,
-observability, packaging, staged snapshots, an append-only journal with background
-rewrite, master-replica replication with authentication and read-only replicas, a
-configuration file and a Unix domain socket. Transactions, Pub/Sub, Lua scripting,
-cluster mode, non-string data types and automatic failover (`WAIT`, sentinel) are not
-implemented yet.
+chilux covers the string data type, expiry, eviction, observability, packaging, staged
+snapshots, an append-only journal with background rewrite, master-replica replication with
+authentication and read-only replicas, confirmable writes with `WAIT` and a write gate, a
+configuration file and a Unix domain socket. Transactions, Pub/Sub, Lua scripting, cluster
+mode, non-string data types and automatic failover are not implemented yet.
 
 ## Requirements
 
@@ -37,8 +36,8 @@ implemented yet.
   append-only journal with `appendfsync always|everysec|no`, crash recovery and
   `BGREWRITEAOF` with automatic rewrite thresholds.
 - **Replication**: full and partial synchronisation, `REPLICAOF`, read-only replicas,
-  master authentication with `masterauth`, `REPLCONF ACK` lag reporting, and manual
-  promotion.
+  master authentication with `masterauth`, `REPLCONF ACK` lag reporting, `WAIT` for
+  confirmable writes, a `min-replicas-to-write` write gate, and manual promotion.
 - **Configuration file and Unix socket**: `--config` / `CONFIG REWRITE` in the Redis
   layout, and `--unixsocket` for local-only deployments.
 - **Static binary**: builds as a self-contained Linux binary with musl for containers and
@@ -116,6 +115,8 @@ accepted. `--config PATH` reads the same settings from a file in the Redis layou
 | `--max-replicas N` | `64` | Maximum number of attached replicas |
 | `--repl-max-fullsync N` | `4` | Maximum number of concurrent full synchronisations |
 | `--repl-pending-limit SIZE` | the backlog size | Bytes buffered for a replica that is still synchronising |
+| `--min-replicas-to-write N` | `0` (disabled) | Good replicas a master needs before it accepts a write |
+| `--min-replicas-max-lag SECONDS` | `10` | Age of the last replica acknowledgement that still counts as good |
 | `--config PATH` | none | Read the settings from a configuration file; command-line flags win |
 | `--healthcheck` | off | Probe the local listener and exit; used as the container health check |
 
@@ -150,7 +151,7 @@ See [docs/observability.md](docs/observability.md) for details.
 - [Benchmarking](docs/benchmarking.md)
 - [Compatibility](docs/compatibility.md)
 - [Benchmark environment](docs/bench-env.md)
-- [v0.2 benchmark report](docs/bench-reports/v0.2.md)
+- [Benchmark report](docs/bench-reports/v0.2.md)
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
