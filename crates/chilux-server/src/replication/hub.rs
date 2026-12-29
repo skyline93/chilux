@@ -242,11 +242,14 @@ impl Replication {
     }
 
     /// Publish one ordered effect to the backlog and to every replica.
-    pub fn publish(&self, entry: &LogEntry) {
+    ///
+    /// Returns the offset the entry reached in the stream, which is where the
+    /// entry ends.
+    pub fn publish(&self, entry: &LogEntry) -> u64 {
         self.publish_bytes(
             encode_command(&entry.record),
             matches!(entry.record, Record::Flush),
-        );
+        )
     }
 
     /// Publish a raw command to the replication stream.
@@ -268,7 +271,7 @@ impl Replication {
             .any(|replica| replica.synced && !replica.sink.is_closed())
     }
 
-    pub(super) fn publish_bytes(&self, bytes: Vec<u8>, is_flush: bool) {
+    pub(super) fn publish_bytes(&self, bytes: Vec<u8>, is_flush: bool) -> u64 {
         let mut backlog = self.backlog.lock().expect("backlog poisoned");
         let mut replicas = self.replicas.lock().expect("replicas poisoned");
         let limits = self.limits.read().expect("limits lock poisoned");
@@ -279,7 +282,7 @@ impl Replication {
             backlog.buf.pop_front();
             backlog.start += 1;
         }
-        self.offset.fetch_add(len as u64, Ordering::Relaxed);
+        let end = self.offset.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
 
         replicas.retain_mut(|replica| {
             if replica.sink.is_closed() {
@@ -306,18 +309,36 @@ impl Replication {
                 true
             }
         });
+        end
     }
 
     /// Record the offset a replica acknowledged.
     pub fn note_ack(&self, id: u64, offset: u64) {
-        let mut replicas = self.replicas.lock().expect("replicas poisoned");
-        if let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) {
-            // An acknowledgement may never move backwards.
-            if offset > replica.ack_offset {
-                replica.ack_offset = offset;
+        {
+            let mut replicas = self.replicas.lock().expect("replicas poisoned");
+            if let Some(replica) = replicas.iter_mut().find(|replica| replica.id == id) {
+                // An acknowledgement may never move backwards.
+                if offset > replica.ack_offset {
+                    replica.ack_offset = offset;
+                }
+                replica.last_ack_ms = crate::persist::wall_now_ms_u64();
             }
-            replica.last_ack_ms = crate::persist::wall_now_ms_u64();
         }
+        // A client may be waiting for exactly this acknowledgement.
+        self.evaluate_waits();
+    }
+
+    /// Whether a client waits for a replica to acknowledge.
+    pub fn has_waiting_client(&self) -> bool {
+        self.db().is_some_and(|db| !db.waits().is_empty())
+    }
+
+    /// Complete the clients whose condition is met.
+    fn evaluate_waits(&self) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        db.waits().evaluate(&|target| self.count_acks(target));
     }
 
     /// Consume the bytes a replica sent on its replication link.

@@ -120,6 +120,12 @@ jobs:
       - name: Replication health and write gate
         run: tests/persistence/replication_health.py
 
+      - name: Wait for replication
+        run: tests/persistence/wait.py --backend mio
+
+      - name: Wait for replication (io_uring)
+        run: tests/persistence/wait.py --backend io_uring
+
       - name: Replication authentication
         run: tests/persistence/replication_auth.py
 

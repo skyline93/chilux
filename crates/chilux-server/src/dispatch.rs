@@ -151,6 +151,7 @@ fn dispatch_inner(
     if name.is_empty() {
         return; // empty inline line
     }
+    let is_write = is_write_command(name);
 
     if !internal {
         if let Some(generation) = db.auth_snapshot() {
@@ -165,16 +166,20 @@ fn dispatch_inner(
         }
         // A replica serves reads but rejects writes, so a client cannot make the
         // replica's data set diverge from the master's.
-        if db.replica_read_only() && is_write_command(name) {
+        if db.replica_read_only() && is_write {
             return w.error(b"READONLY You can't write against a read only replica.");
         }
         // A master that lost its replicas refuses writes, so a master that is
         // cut off from the topology cannot keep accepting writes that no
         // replica will ever receive.
-        if is_write_command(name) && !db.enough_good_replicas() {
+        if is_write && !db.enough_good_replicas() {
             return w.error(b"NOREPLICAS Not enough good replicas to write.");
         }
     }
+
+    // A write is tagged with the connection that caused it, so the client can
+    // learn the offset its write reached in the replication stream.
+    let _origin = is_write.then(|| crate::wait::set_current_origin(ctx.origin.clone()));
 
     let mark = w.len();
     let errors_before = w.errors();
@@ -184,7 +189,7 @@ fn dispatch_inner(
 
     // A write that could not be journaled must not be reported as a success: the
     // client would believe the record is durable when it is not.
-    if !internal && db.journal_failed() && is_write_command(name) && w.errors() == errors_before {
+    if !internal && db.journal_failed() && is_write && w.errors() == errors_before {
         if let Some(message) = db.journal_error() {
             w.truncate(mark);
             let reply = misconf_reply(&message);
@@ -244,6 +249,8 @@ fn run_command(
                 cmd_scan(db, cmd, w);
             } else if eq(name, b"info") {
                 cmd_info(db, cmd, w);
+            } else if eq(name, b"wait") {
+                cmd_wait(db, cmd, w, ctx);
             } else if eq(name, b"save") {
                 cmd_save(db, cmd, w);
             } else {

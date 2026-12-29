@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `WAIT numreplicas timeout`: wait until enough replicas have acknowledged the
+  writes of the connection that runs it, and answer with the number of
+  replicas that acknowledged. A timeout answers with the count that was
+  reached rather than with an error, and a waiting client stops reading
+  without holding up the other clients of its worker.
 - Replication health visibility: the per-replica line of `INFO replication` reports the
   state, the acknowledged offset, the byte lag, the time lag and the age of the last
   acknowledgement, and the replica side reports the master's replication id, the offsets
@@ -19,6 +24,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A write gate: `--min-replicas-to-write` and `--min-replicas-max-lag` refuse a write
   with the Redis `NOREPLICAS` reply while too few replicas acknowledged recently. Both
   settings can be changed at runtime with `CONFIG SET`.
+- The number of clients that wait for a deferred reply in `INFO clients`
+  (`blocked_clients`) and in the Prometheus endpoint.
 
 ### Fixed
 

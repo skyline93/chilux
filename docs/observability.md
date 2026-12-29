@@ -11,7 +11,7 @@ passing section names (or `all`, `default`, `everything`) selects sections.
 | Section | Highlights |
 |---|---|
 | `Server` | `redis_version:7.2.0` (compatibility identifier), `chilux_version`, `redis_mode`, `os`, `arch_bits`, `multiplexing_api` (event-loop backend), `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`, `io_threads_active` |
-| `Clients` | `connected_clients`, `maxclients`, `blocked_clients` |
+| `Clients` | `connected_clients`, `maxclients`, `blocked_clients` (the clients that wait for a deferred reply) |
 | `Memory` | `used_memory`, `used_memory_rss`, `used_memory_peak`, `used_memory_peak_perc`, `used_memory_overhead` (slot and timing-wheel storage), `used_memory_dataset` (live entries), `total_system_memory`, `maxmemory`, `maxmemory_policy`, `mem_fragmentation_ratio`, `mem_allocator`. `used_memory_rss` is the current RSS on both Linux and macOS. |
 | `Persistence` | `aof_enabled`, `aof_fsync_policy`, `aof_current_size`, `aof_base_size`, `aof_total_fsyncs`, `aof_last_write_status`, `aof_write_errors`, `aof_rewrite_in_progress`, `aof_rewrites`, `aof_last_rewrite_time_sec`, `aof_last_bgrewrite_status`, `auto_aof_rewrite_percentage`, `auto_aof_rewrite_min_size`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `rdb_saves`, `rdb_bgsave_in_progress` |
 | `Stats` | `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `instantaneous_input_kbps`, `instantaneous_output_kbps`, `total_net_input_bytes`, `total_net_output_bytes`, `rejected_connections`, `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`, `total_error_replies`, `total_reads_processed`, `total_writes_processed` |
@@ -113,6 +113,7 @@ therefore cannot delay the others.
 | `chilux_build_info{version,allocator}` | gauge | Build information |
 | `chilux_uptime_seconds` | gauge | Process uptime |
 | `chilux_connected_clients` | gauge | Open client connections |
+| `chilux_blocked_clients` | gauge | Clients that wait for a deferred reply (`WAIT`) |
 | `chilux_total_connections_received_total` | counter | Accepted connections |
 | `chilux_total_commands_processed_total` | counter | Commands executed |
 | `chilux_instantaneous_ops_per_sec` | gauge | Recent command rate |

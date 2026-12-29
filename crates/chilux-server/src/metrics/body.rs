@@ -42,6 +42,12 @@ pub(super) fn body(db: &Db) -> String {
         "Currently open client connections.",
         stats.connected_clients,
     );
+    gauge(
+        &mut out,
+        "chilux_blocked_clients",
+        "Clients that wait for a deferred reply.",
+        db.waits().len(),
+    );
     counter(
         &mut out,
         "chilux_total_connections_received_total",

@@ -96,9 +96,10 @@ pub(super) fn info_sections(db: &Db) -> Vec<(&'static str, String)> {
     let clients = format!(
         "connected_clients:{}\r\ncluster_connections:0\r\nmaxclients:{}\r\n\
          client_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\n\
-         blocked_clients:0\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n",
+         blocked_clients:{}\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n",
         stats.connected_clients,
         db.maxclients(),
+        db.waits().len(),
     );
 
     let memory = format!(

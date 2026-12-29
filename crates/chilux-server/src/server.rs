@@ -37,6 +37,7 @@ use crate::replication::{DRAIN_CHUNK, PsyncRequest, REPLICA_INPUT_LIMIT, Replica
 use crate::stream::Stream;
 
 mod accept;
+mod blocked;
 mod lifecycle;
 mod replica;
 mod session;
@@ -109,6 +110,8 @@ pub struct Server {
     last_sweep: Instant,
     /// Open connections, so the idle tick does not scan the slot vector.
     open_clients: usize,
+    /// The tokens of the clients that wait for a deferred reply.
+    blocked: Vec<Token>,
 }
 
 /// One accepted connection handed over by the acceptor thread.
@@ -187,6 +190,7 @@ impl Server {
             spin_rounds: spin_rounds_from_env(),
             last_sweep: Instant::now(),
             open_clients: 0,
+            blocked: Vec::new(),
         })
     }
 
@@ -218,6 +222,7 @@ impl Server {
             spin_rounds: spin_rounds_from_env(),
             last_sweep: Instant::now(),
             open_clients: 0,
+            blocked: Vec::new(),
         }
     }
 
@@ -267,11 +272,18 @@ impl Server {
             } else {
                 self.idle_timeout
             });
+            // A client that waits for a reply has a deadline: the loop wakes up
+            // in time to answer it.
+            let timeout = self.wait_timeout(timeout);
             self.poll.poll(timeout)?;
             // The poll may have blocked for a while: refresh the clock before the
             // commands of this batch read it, so their age and idle figures are
             // current.
             self.db.tick();
+            // Answer the clients whose wait expired, then write the replies that
+            // are ready.
+            self.expire_waits();
+            self.complete_blocked();
 
             self.ready.clear();
             let mut quit = false;
@@ -309,6 +321,8 @@ impl Server {
                 }
             }
             self.sweep_idle_if_due();
+            // An event may have completed a wait: write its reply.
+            self.complete_blocked();
             // Just finished a batch; the next one is likely already in the kernel queue, so poll with zero timeout for a few more rounds.
             spins_left = self.spin_rounds;
         }
@@ -336,14 +350,15 @@ impl Server {
             .clients
             .get(token as usize)
             .and_then(Option::as_ref)
-            .is_some_and(|c| c.conn.over_high_water());
+            .is_some_and(|c| c.conn.over_high_water() || c.ctx.blocked.is_some());
 
         if writable && !self.flush(token) {
             self.close(token);
             return;
         }
 
-        // Pause reading while the client is not draining its replies.
+        // Pause reading while the client is not draining its replies, and while
+        // it waits for a deferred reply.
         if readable && !blocked && !self.read_and_dispatch(token) {
             self.close(token);
             return;

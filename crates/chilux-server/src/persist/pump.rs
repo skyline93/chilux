@@ -177,6 +177,7 @@ fn pump(
                         seq: 0,
                         record: Record::Flush,
                         ack,
+                        origin: None,
                     },
                     &aof,
                     &repl,
@@ -196,15 +197,32 @@ fn forward(entry: LogEntry, aof: &Option<Sender<JournalMsg>>, repl: &Arc<Replica
         Some(tx) => {
             let replica_copy = clone_entry(&entry);
             let _ = tx.send(JournalMsg::Entry(entry));
-            repl.publish(&replica_copy);
+            publish(&replica_copy, repl);
         }
         None => {
             let mut entry = entry;
             if let Some(ack) = entry.ack.take() {
                 let _ = ack.send(Ok(()));
             }
-            repl.publish(&entry);
+            publish(&entry, repl);
         }
+    }
+}
+
+/// Publish an entry to the replicas and report the offset it reached.
+///
+/// The offset is assigned here, so this is where a client learns where its own
+/// write ended in the stream.
+fn publish(entry: &LogEntry, repl: &Arc<Replication>) {
+    let end = repl.publish(entry);
+    let Some(tag) = entry.origin.as_ref() else {
+        return;
+    };
+    tag.origin.publish(tag.seq, end);
+    // A client may be waiting for this write: ask the replicas to acknowledge
+    // it right away instead of waiting for the next tick.
+    if repl.has_waiting_client() {
+        repl.publish_getack();
     }
 }
 
@@ -214,5 +232,8 @@ fn clone_entry(entry: &LogEntry) -> LogEntry {
         seq: entry.seq,
         record: entry.record.clone(),
         ack: None,
+        // The copy that reaches the stream carries the tag, so the offset of
+        // the client's write can be reported.
+        origin: entry.origin.clone(),
     }
 }

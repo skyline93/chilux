@@ -67,12 +67,21 @@ continue to work.
 | `REPLICAOF NO ONE` (alias `SLAVEOF NO ONE`) | Stop following a master and become a master. This is the manual promotion path: the replication thread is stopped and joined before the reply, so no command from the old stream is applied afterwards, and the server gets a fresh replication id. |
 | `PSYNC <replid> <offset>` | Replication handshake used by the built-in replica. Replies `+FULLRESYNC` plus a chunked snapshot, or `+CONTINUE` plus the retained backlog. |
 | `REPLCONF <option> <value> ...` | Accepted for client compatibility; the offset acknowledgement it triggers is not required by this implementation. The replica sends `REPLCONF listening-port <port>` before the handshake. |
+| `WAIT numreplicas timeout` | Wait until `numreplicas` replicas have acknowledged the writes this connection made, and answer with the number of replicas that acknowledged. `timeout` is in milliseconds; `0` waits forever. A timeout is not an error: the reply carries the number of replicas that acknowledged in time. The client stops reading while it waits, and the other clients of its worker are not held up. On a replica the number of downstream replicas is answered right away (`0`, because cascading is out of scope), where Redis refuses the command. |
 
 A snapshot is written shard by shard under a read lock, then atomically renamed into place;
 there is no `fork`. Without a journal the whole data set is copied under all segment read
 locks at once, so the file is a real point in time; with `--appendonly yes` the copy is
 shard-fuzzy instead and only each shard is locked, which is cheaper because the journal
 covers the gap.
+
+`WAIT` waits for the writes of the connection that runs it. Every write is tagged with
+the connection that caused it, and the offset it reaches in the replication stream is
+reported back when the ordering pump publishes it. The command answers as soon as enough
+replicas have acknowledged that offset, and asks the replicas for an acknowledgement
+while it waits, so the answer does not have to wait for the next tick. Because the reply
+is deferred, the client stops reading until it arrives; the commands that were pipelined
+behind it run afterwards, in order.
 
 The append-only journal stores absolute effects (`SET` with an absolute expiry, `DEL`,
 `PEXPIREAT`, `PERSIST` as an expiry of zero, `RENAME` and a flush marker written by both

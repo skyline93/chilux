@@ -96,12 +96,18 @@ impl Db {
             min_replicas_max_lag: AtomicU64::new(10),
             startup_config: std::sync::Mutex::new(None),
             clients: Arc::new(crate::clients::ClientRegistry::new()),
+            waits: Arc::new(crate::wait::WaitRegistry::new()),
         }
     }
 
     /// The registry of open client connections.
     pub fn clients(&self) -> &Arc<crate::clients::ClientRegistry> {
         &self.clients
+    }
+
+    /// The registry of clients that wait for a deferred reply.
+    pub fn waits(&self) -> &Arc<crate::wait::WaitRegistry> {
+        &self.waits
     }
 
     /// Number of shards.
@@ -208,6 +214,29 @@ impl Db {
             replication.good_replicas(self.min_replicas_max_lag())
         });
         good >= min
+    }
+
+    /// Complete the clients whose wait condition is met.
+    pub fn evaluate_waits(&self) {
+        let Some(replication) = self.replication() else {
+            return;
+        };
+        self.waits()
+            .evaluate(&|target| replication.count_acks(target));
+    }
+
+    /// Answer the clients whose wait expired.
+    ///
+    /// A timeout is not an error: the reply carries the number of replicas that
+    /// acknowledged in time.
+    pub fn expire_waits(&self) {
+        let Some(replication) = self.replication() else {
+            return;
+        };
+        self.waits().expire(
+            &|target| replication.count_acks(target),
+            crate::persist::wall_now_ms_u64(),
+        );
     }
 
     /// Message of the last append-only file failure, when the journal is unhealthy.

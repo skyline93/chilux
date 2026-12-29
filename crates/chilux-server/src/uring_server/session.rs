@@ -7,7 +7,12 @@ impl Server {
         let Some(client) = self.clients.get(idx).and_then(Option::as_ref) else {
             return;
         };
-        if client.recv_armed || client.closing || client.over_high_water(self.net.write_high_water)
+        if client.recv_armed
+            || client.closing
+            || client.over_high_water(self.net.write_high_water)
+            // A client that waits for a deferred reply does not read: the
+            // commands behind it run once the reply is written.
+            || client.ctx.blocked.is_some()
         {
             return;
         }
@@ -95,7 +100,7 @@ impl Server {
 
     /// Parse and execute complete commands in the read buffer; a protocol error switches to closing.
     pub(super) fn process(&mut self, idx: usize) {
-        let (ok, psync) = {
+        let (ok, psync, deferred) = {
             let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) else {
                 return;
             };
@@ -141,6 +146,9 @@ impl Server {
             (
                 ok && !client.over_output_limit(self.net.write_buf_max),
                 client.ctx.psync.take(),
+                // A command that defers its reply parks the client until its
+                // condition is met.
+                client.ctx.blocked.is_some(),
             )
         };
         if let Some(client) = self.clients.get_mut(idx).and_then(Option::as_mut) {
@@ -166,6 +174,9 @@ impl Server {
         }
         if let Some(req) = psync {
             self.start_replica(idx, req);
+        }
+        if deferred {
+            self.note_blocked(idx);
         }
     }
     /// `QUIT` / protocol error: switch to `closing` once replies are sent.

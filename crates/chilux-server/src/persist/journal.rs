@@ -33,6 +33,20 @@ pub struct LogEntry {
     pub record: Record,
     /// `appendfsync always`: acknowledged after the batch is fsynced.
     pub ack: Option<Sender<Ack>>,
+    /// The connection that caused the write, when a client caused it.
+    ///
+    /// The tag lets a client learn the offset its own write reached in the
+    /// replication stream, which is what `WAIT` waits for.
+    pub origin: Option<OriginTag>,
+}
+
+/// The connection that caused a logged entry.
+#[derive(Debug, Clone)]
+pub struct OriginTag {
+    /// The origin of the connection.
+    pub origin: Arc<crate::wait::WriteOrigin>,
+    /// The sequence of the entry within that connection.
+    pub seq: u64,
 }
 
 /// Messages from write paths to the ordering pump.
@@ -316,6 +330,7 @@ impl Persistence {
                                 expire_unix_ms: expire,
                             },
                             ack: None,
+                            origin: None,
                         };
                         let mut bytes = Vec::new();
                         write_batch(&mut bytes, &entry);
