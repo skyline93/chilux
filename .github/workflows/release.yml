@@ -197,7 +197,7 @@ jobs:
 
   publish:
     name: publish ${{ env.TAG }}
-    needs: [build, build-macos]
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -265,3 +265,68 @@ jobs:
             dist/*.tar.gz dist/SHA256SUMS dist/*.sig dist/*.pem dist/*.spdx.json \
             --title "chilux $TAG" \
             --generate-notes
+
+  # The macOS runners are scarce, so the macOS assets are attached to the
+  # release that the publish job has already created. A job that waited too
+  # long for a runner is rerun on its own (`gh run rerun --failed`), without
+  # rebuilding or republishing the Linux assets.
+  publish-macos:
+    name: publish macos ${{ env.TAG }}
+    needs: [publish, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chilux-macos
+          path: dist
+
+      # The checksums cover every asset, so the published file is extended
+      # rather than replaced: it keeps the Linux lines it already has.
+      - name: Extend the checksum file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern SHA256SUMS --dir dist
+          cd dist
+          sha256sum ./*.tar.gz > macos.sums
+          cat SHA256SUMS macos.sums | sort -k2 > SHA256SUMS.new
+          mv SHA256SUMS.new SHA256SUMS
+          rm macos.sums
+          ls -l
+
+      - uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
+
+      - name: Sign the macOS artifacts (keyless)
+        run: |
+          set -euo pipefail
+          for file in dist/*.tar.gz dist/SHA256SUMS; do
+            cosign sign-blob --yes \
+              --output-signature "${file}.sig" \
+              --output-certificate "${file}.pem" \
+              "$file"
+          done
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Attach the macOS assets to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" \
+            dist/*.tar.gz dist/SHA256SUMS dist/*.sig dist/*.pem \
+            --clobber
