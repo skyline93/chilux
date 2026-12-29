@@ -123,10 +123,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Native macOS build: the binary links against the system libraries of
-          # the runner, like every other macOS server.
-          - runner: macos-latest
+          # Native macOS builds: the binary links against the system libraries
+          # of the runner, like every other macOS server. The runner image and
+          # the target triple are pinned, so the architecture of the asset does
+          # not depend on what "latest" happens to point at.
+          - runner: macos-15-arm64
+            target: aarch64-apple-darwin
             suffix: aarch64-apple-darwin
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            suffix: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -141,17 +147,28 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
       - name: Build
-        run: cargo build --release -p chilux-server
+        run: cargo build --release -p chilux-server --target "${{ matrix.target }}"
 
       - name: Collect release artifact
         env:
           TAG: ${{ env.TAG }}
           SUFFIX: ${{ matrix.suffix }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/release/chilux dist/chilux
+          cp "target/${TARGET}/release/chilux" dist/chilux
           chmod +x dist/chilux
+          # The asset name states the architecture, so the binary has to match it.
+          case "${TARGET}" in
+            aarch64-apple-darwin) expected=arm64 ;;
+            x86_64-apple-darwin) expected=x86_64 ;;
+            *) echo "unknown target: ${TARGET}" >&2; exit 1 ;;
+          esac
+          if ! lipo -archs dist/chilux | grep -qw "${expected}"; then
+            echo "the binary is not ${expected}: $(lipo -archs dist/chilux)" >&2
+            exit 1
+          fi
           tar -C dist -czf "dist/chilux-${TAG}-${SUFFIX}.tar.gz" chilux
           rm dist/chilux
           ls -l dist
