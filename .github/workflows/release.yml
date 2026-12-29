@@ -196,7 +196,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: publish ${{ github.ref_name }}
+    name: publish ${{ env.TAG }}
     needs: [build, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 30
